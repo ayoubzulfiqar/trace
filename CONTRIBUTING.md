@@ -58,23 +58,26 @@ Tests live in a `#[cfg(test)]` module at the bottom of each file and use `tempfi
 2. Add a `schema_x()` returning the JSON Schema for its arguments.
 3. Register a `ToolSpec` in `TOOLS` with a precise description and correct `read_only`/`idempotent` hints.
 4. Add a test driving it through `handle_message` (see the `mcp::tests` helpers).
-5. Document it in the README tool table.
+5. Document it in `docs/tools.md`, and add it to the grouped list in the README.
 
 ## Adding a New Language
 
-1. Add the grammar crate to `Cargo.toml` and a `Lang` variant with its extensions and grammar in `tree_sitter_detector.rs`.
+1. Add the grammar crate to `Cargo.toml`, then a `Lang` variant and one `Spec` row (name, extensions, separator, grammar) in `tree_sitter_detector.rs`. The row is the only place that metadata lives.
 2. Add a `visit_<lang>` method to the extractor in `structural.rs`. Visitors do their per-node work immediately and *schedule* children and scope/caller pops on the `Queue`; they never recurse.
 3. Add import resolution to `Resolver` and, if relevant, route conventions to `extract_routes`.
 4. Bump `STRUCTURAL_EXTRACTOR_VERSION` so cached facts are re-extracted.
 5. Add tests for symbols, imports, calls and routes.
+6. Add the language to the table in `docs/concepts.md` and the list in the README.
 
-Use a scratch program that prints `node.kind()` and field names to learn a grammar's node types; don't guess them.
+The matches in `run`, `extract_routes` and `Resolver::resolve` have no wildcard arm, so the compiler lists everything a new language must decide.
+
+Learn a grammar's node types from a scratch program that prints `node.kind()` and `cursor.field_name()`; don't guess them. In particular, check whether a part is a *named field* or just a child: several grammars expose one as a plain child, and `child_by_field_name` then silently returns `None`.
 
 ## Adding a New Rule Type
 
 1. Add the field to `ArchitecturalRule` in `invariant.rs` (it uses `deny_unknown_fields`, so older binaries reject configs they don't understand).
 2. Compile it in `CompiledRule::compile` and evaluate it in `CompiledRule::check`.
-3. Add a `ViolationKind` if needed, tests, and the README rules table entry.
+3. Add a `ViolationKind` if needed, tests, and an entry in the field table in `docs/rules.md`.
 
 ## Changing Persistent Formats
 

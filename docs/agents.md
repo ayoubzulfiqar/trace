@@ -142,6 +142,11 @@ Any MCP client can run trace. It needs three things: the absolute path to the bi
 
 Every setting is optional except `command` and `args`. The [environment variables](configuration.md#2-environment-variables) go in `env`.
 
+trace speaks JSON-RPC 2.0 over stdio — requests, notifications and batches — and
+negotiates the MCP protocol version with the client, accepting `2025-11-25`,
+`2025-06-18`, `2025-03-26` and `2024-11-05`. A client that asks for something
+else gets the newest of those.
+
 To check the server outside an agent:
 
 ```bash
