@@ -22,11 +22,11 @@ Restart your agent. It now has 16 trace tools; see [Telling agents to use trace]
 ### Structural index
 
 - **One tree-sitter pass per file** extracts symbols, imports, call edges and HTTP routes. Error-tolerant parsing means files with syntax errors still yield partial facts.
-- **Languages:** Rust, Python, TypeScript/TSX, JavaScript/JSX (`.mjs`, `.cjs`, `.mts`, `.cts`), Go and Java.
+- **18 languages:** Rust, Python, TypeScript/TSX, JavaScript/JSX (`.mjs`, `.cjs`, `.mts`, `.cts`), Go, Java, C, C++, C#, Ruby (including `Rakefile`/`Gemfile`), PHP, Kotlin, Swift, Scala, Dart, Elixir and Lua. `.h` is parsed as C++, which accepts C.
 - **Symbols** carry kind (module, class, struct, enum, interface, trait, function, method, constant, variable, type alias, macro), container (`User::new`, `Service.run`), line span, visibility and a body-free signature.
 - **Call graph** with receiver awareness: `find_callers("Store::open")` keeps calls through `Store`, through `self` inside `Store`, and through values of unknown type, and drops calls through other types. `find_callees` resolves each callee to its likely definition.
-- **Import resolution** to repository files: Rust `crate::`/`self::`/`super::` paths, relative and `@/` ECMAScript imports (including `.js` → `.ts` ESM mapping and `index` files), Python relative/absolute modules, Go packages via `go.mod`, and Java classes. This powers reverse-dependency queries (`find_importers`).
-- **HTTP routes:** Axum, Actix, Rocket, Express/Fastify/Hono, NestJS (with controller prefixes), Next.js app router and pages API, FastAPI, Flask, Django `urls.py`, `net/http` (including Go 1.22 `"GET /path"` patterns), Gin/Echo/Chi, Spring MVC (with class-level `@RequestMapping`) and JAX-RS.
+- **Import resolution** to repository files: Rust `crate::`/`self::`/`super::` paths, relative and `@/` ECMAScript imports (including `.js` → `.ts` ESM mapping and `index` files), Python relative/absolute modules, Go packages via `go.mod`, Java/Kotlin/Scala/C# namespaces, C and C++ includes, PHP PSR-4 namespaces, Ruby `require_relative` and load paths, Dart `package:` URIs, Elixir CamelCase-to-snake_case module paths, and Lua dotted requires. This powers reverse-dependency queries (`find_importers`).
+- **HTTP routes:** Axum, Actix, Rocket, Express/Fastify/Hono, NestJS (with controller prefixes), Next.js app router and pages API, FastAPI, Flask, Django `urls.py`, `net/http` (including Go 1.22 `"GET /path"` patterns), Gin/Echo/Chi, Spring MVC on Java and Kotlin (with class-level `@RequestMapping`), JAX-RS, ASP.NET attribute routing and minimal APIs, Rails (with `resources` expanded and `namespace`/`scope` prefixes), Sinatra, Laravel, Symfony attributes, Phoenix (with nested `scope`) and Vapor.
 - **Incremental and persistent:**
   - The walk runs in parallel and honours `.gitignore`, `.ignore` and `.traceignore`.
   - A file whose `(mtime, size)` is unchanged is never read. A touched-but-identical file is hashed but not re-parsed. Changed files are parsed in parallel.
@@ -93,7 +93,7 @@ Environment variables:
 
 | Variable | Effect |
 |---|---|
-| `TRACE_VERSION=2.6.9` | Pin a version |
+| `TRACE_VERSION=2.7.0` | Pin a version |
 | `TRACE_INSTALL_DIR=…` | Install directory |
 | `TRACE_PACKAGE=1` | On Linux, install the native package through apt/dnf/pacman |
 | `TRACE_NO_SETUP=1` | Skip registration |
@@ -106,13 +106,13 @@ Every release includes native packages, each built inside its distribution. They
 
 | Distribution | Package | Install |
 |---|---|---|
-| Debian / Ubuntu (amd64, arm64) | `trace_2.6.9-1_amd64.deb` | `sudo apt install ./trace_2.6.9-1_amd64.deb` |
-| Fedora (x86_64, aarch64) | `trace-2.6.9-1.x86_64.rpm` | `sudo dnf install ./trace-2.6.9-1.x86_64.rpm` |
-| Arch Linux (x86_64) | `trace-2.6.9-1-x86_64.pkg.tar.zst` | `sudo pacman -U trace-2.6.9-1-x86_64.pkg.tar.zst` |
+| Debian / Ubuntu (amd64, arm64) | `trace_2.7.0-1_amd64.deb` | `sudo apt install ./trace_2.7.0-1_amd64.deb` |
+| Fedora (x86_64, aarch64) | `trace-2.7.0-1.x86_64.rpm` | `sudo dnf install ./trace-2.7.0-1.x86_64.rpm` |
+| Arch Linux (x86_64) | `trace-2.7.0-1-x86_64.pkg.tar.zst` | `sudo pacman -U trace-2.7.0-1-x86_64.pkg.tar.zst` |
 
 Arch users can also build from [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD).
 
-The portable `trace-v2.6.9-<os>-<arch>` archives (Linux, macOS, Windows) contain just the binary. The Linux archives are built on Ubuntu 22.04 (glibc).
+The portable `trace-v2.7.0-<os>-<arch>` archives (Linux, macOS, Windows) contain just the binary. The Linux archives are built on Ubuntu 22.04 (glibc).
 
 ### From source
 
