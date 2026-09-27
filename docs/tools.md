@@ -43,6 +43,8 @@ Returns the file's language, its line count, and each symbol with kind, parent, 
 
 **Use it when** the agent needs to know what is in a file before editing it. A 2,000-line file costs a few hundred tokens this way instead of tens of thousands.
 
+Works for every [supported language](concepts.md#5-supported-languages), and a file that does not compile still yields what could be parsed.
+
 Symbol kinds: `module`, `class`, `struct`, `enum`, `interface`, `trait`, `function`, `method`, `constant`, `variable`, `type_alias`, `macro`.
 
 ### `find_symbol`
@@ -173,7 +175,22 @@ Every HTTP route the project declares.
   {"method":"DELETE","path":"/users/:id","handler":"","file":"src/controllers/users.ts","line":11}]}
 ```
 
-Recognised frameworks: Axum, Actix, Rocket, Express, Fastify, Hono, NestJS, Next.js, FastAPI, Flask, Django, net/http, Gin, Echo, Chi, Spring MVC, JAX-RS. `handler` is empty when the handler is an inline closure.
+Recognised frameworks, by language:
+
+| Language | Frameworks |
+|---|---|
+| Rust | Axum, Actix, Rocket |
+| TypeScript, JavaScript | Express, Fastify, Hono, NestJS, Next.js (app router and pages API) |
+| Python | FastAPI, Flask, Django `urls.py` |
+| Go | net/http (including Go 1.22 `"GET /path"` patterns), Gin, Echo, Chi |
+| Java, Kotlin | Spring MVC, JAX-RS |
+| C# | ASP.NET attribute routing, minimal APIs |
+| Ruby | Rails (`resources` expanded, `namespace`/`scope` prefixes), Sinatra |
+| PHP | Laravel, Symfony attributes |
+| Elixir | Phoenix (including nested `scope`) |
+| Swift | Vapor |
+
+`handler` is empty when the handler is an inline closure — the route's file and line still locate it.
 
 **Use it when** you need the API surface: which endpoints exist, which file serves one, whether a path is already taken.
 

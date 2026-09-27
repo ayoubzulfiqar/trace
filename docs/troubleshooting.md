@@ -90,7 +90,7 @@ Work through this list:
 
 | Check | How |
 |---|---|
-| Is the language supported? | Rust, Python, TypeScript, JavaScript, Go, Java ([full list](concepts.md#5-supported-languages)) |
+| Is the language supported? | Rust, Python, TypeScript, JavaScript, Go, Java, C, C++, C#, Ruby, PHP, Kotlin, Swift, Scala, Dart, Elixir, Lua ([full list](concepts.md#5-supported-languages)) |
 | Is the file ignored? | `git check-ignore -v path/to/file`, and look in `.traceignore` |
 | Is it in a skipped directory? | `node_modules`, `target`, `dist`, hidden directories, … ([what gets skipped](concepts.md#6-what-gets-skipped)) |
 | Is it over 2 MB? | `ls -l path/to/file` — oversized files are not indexed |
