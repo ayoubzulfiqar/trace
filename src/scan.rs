@@ -14,7 +14,7 @@
 
 use crate::structural::{
     extract_with_lang, IndexedFile, StructuralGraph, BUILD_MANIFESTS, BUILD_OUTPUT_DIRS,
-    MAX_FILE_BYTES, SKIP_DIRS,
+    DOTNET_OUTPUT_DIRS, DOTNET_PROJECT_EXTS, MAX_FILE_BYTES, SKIP_DIRS,
 };
 use crate::tree_sitter_detector::Lang;
 use rayon::prelude::*;
@@ -79,14 +79,29 @@ fn skip_dir(entry: &ignore::DirEntry) -> bool {
     if SKIP_DIRS.contains(&name.as_ref()) {
         return true;
     }
+    let parent = entry.path().parent();
+    // `bin` and `obj` next to a .NET project file are always generated.
+    if DOTNET_OUTPUT_DIRS.contains(&name.as_ref()) && parent.is_some_and(has_dotnet_project) {
+        return true;
+    }
     if !BUILD_OUTPUT_DIRS.contains(&name.as_ref()) {
         return false;
     }
     entry.depth() == 1
-        || entry
-            .path()
-            .parent()
-            .is_some_and(|parent| BUILD_MANIFESTS.iter().any(|m| parent.join(m).is_file()))
+        || parent.is_some_and(|parent| BUILD_MANIFESTS.iter().any(|m| parent.join(m).is_file()))
+}
+
+/// Does `dir` hold a .NET project or solution file?
+fn has_dotnet_project(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry
+                .path()
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| DOTNET_PROJECT_EXTS.contains(&ext))
+        })
+    })
 }
 
 fn mtime_ns(meta: &std::fs::Metadata) -> i64 {
@@ -499,6 +514,40 @@ mod tests {
         let walk = collect_files(root.path());
         let rels: Vec<&str> = walk.files.iter().map(|f| f.rel.as_str()).collect();
         assert_eq!(rels, vec!["app/main.py"]);
+    }
+
+    #[test]
+    fn generated_output_directories_are_skipped_per_ecosystem() {
+        let root = tmp_tree(&[
+            // .NET puts generated code in bin/ and obj/ beside the project file.
+            ("service/Service.csproj", "<Project />"),
+            ("service/Program.cs", "class Program {}"),
+            ("service/obj/Debug/Generated.cs", "class Generated {}"),
+            ("service/bin/Release/Service.cs", "class Built {}"),
+            // A bin directory without a project file holds real tools.
+            ("tools/bin/deploy.rb", "puts 1"),
+            // Elixir builds into _build and vendors into deps beside mix.exs.
+            ("mix.exs", "defmodule App.MixProject do\nend\n"),
+            ("lib/app.ex", "defmodule App do\nend\n"),
+            ("_build/dev/lib/app/app.ex", "defmodule Stale do\nend\n"),
+            ("deps/jason/lib/jason.ex", "defmodule Jason do\nend\n"),
+            // Vendored iOS dependencies.
+            ("Pods/Alamofire/Source/Alamofire.swift", "public class A {}"),
+            ("Sources/App/main.swift", "print(1)"),
+        ]);
+        let walk = collect_files(root.path());
+        let mut rels: Vec<&str> = walk.files.iter().map(|f| f.rel.as_str()).collect();
+        rels.sort();
+        assert_eq!(
+            rels,
+            vec![
+                "Sources/App/main.swift",
+                "lib/app.ex",
+                "mix.exs",
+                "service/Program.cs",
+                "tools/bin/deploy.rb",
+            ]
+        );
     }
 
     #[test]

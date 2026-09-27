@@ -121,8 +121,6 @@ enum Commands {
     },
     /// Print the man page (roff) to stdout
     Man,
-    #[command(hide = true)]
-    Test,
 }
 
 #[derive(Subcommand)]
@@ -264,7 +262,6 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Man => {
             clap_mangen::Man::new(Cli::command()).render(&mut std::io::stdout())?;
         }
-        Commands::Test => eprintln!("Run `cargo test` instead"),
     }
     Ok(ExitCode::SUCCESS)
 }

@@ -346,12 +346,26 @@ pub const SKIP_DIRS: &[&str] = &[
     ".vscode-test",
     ".metals",
     ".claude",
+    // Vendored dependencies and build products that are not hidden.
+    "Pods",
+    "DerivedData",
+    "_build",
 ];
 
 /// Names that are build output only in context (`build/` next to a
 /// `package.json`) but legitimate source elsewhere (a Java package `build`).
 /// Skipped at the project root or beside a build manifest.
-pub const BUILD_OUTPUT_DIRS: &[&str] = &["target", "dist", "build", "out", "coverage", "vendor"];
+pub const BUILD_OUTPUT_DIRS: &[&str] = &[
+    "target", "dist", "build", "out", "coverage", "vendor", "obj", "deps",
+];
+
+/// Generated only in a .NET project, where they always are. `bin` holds real
+/// tools in plenty of other projects, so it is not skipped on its own.
+pub const DOTNET_OUTPUT_DIRS: &[&str] = &["bin", "obj"];
+
+/// Project files that identify a .NET project. They are named after the
+/// project, so only their extension can be matched.
+pub const DOTNET_PROJECT_EXTS: &[&str] = &["csproj", "fsproj", "vbproj", "sln", "slnx"];
 
 /// Files marking a directory as a package/build root.
 pub const BUILD_MANIFESTS: &[&str] = &[
@@ -366,6 +380,11 @@ pub const BUILD_MANIFESTS: &[&str] = &[
     "setup.cfg",
     "composer.json",
     "Gemfile",
+    "mix.exs",
+    "pubspec.yaml",
+    "build.sbt",
+    "Package.swift",
+    "CMakeLists.txt",
 ];
 
 /// Is this extension scannable by a structural extractor?
