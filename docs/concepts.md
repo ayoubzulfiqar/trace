@@ -90,16 +90,38 @@ trace rebuilds the index itself whenever the cache cannot be trusted.
 
 ## 5. Supported languages
 
-| Language | Extensions | Symbols | Imports | Calls | Routes |
-|---|---|---|---|---|---|
-| Rust | `.rs` | ✓ | ✓ | ✓ (including inside macros) | Axum, Actix, Rocket |
-| Python | `.py`, `.pyi` | ✓ | ✓ | ✓ | FastAPI, Flask, Django |
-| TypeScript | `.ts`, `.mts`, `.cts`, `.tsx` | ✓ | ✓ | ✓ | Express, Fastify, Hono, NestJS, Next.js |
-| JavaScript | `.js`, `.jsx`, `.mjs`, `.cjs` | ✓ | ✓ | ✓ | same as TypeScript |
-| Go | `.go` | ✓ | ✓ | ✓ | net/http, Gin, Echo, Chi |
-| Java | `.java` | ✓ | ✓ | ✓ | Spring MVC, JAX-RS |
+Eighteen languages, every one of them with symbols, imports and call edges.
+Routes are listed where the language has a dominant framework convention.
+
+| Language | Extensions | Calls | Routes |
+|---|---|---|---|
+| Rust | `.rs` | ✓ (including inside macros) | Axum, Actix, Rocket |
+| Python | `.py`, `.pyi` | ✓ | FastAPI, Flask, Django |
+| TypeScript | `.ts`, `.mts`, `.cts` | ✓ | Express, Fastify, Hono, NestJS, Next.js |
+| TSX | `.tsx` | ✓ | same as TypeScript |
+| JavaScript | `.js`, `.jsx`, `.mjs`, `.cjs` | ✓ | same as TypeScript |
+| Go | `.go` | ✓ | net/http, Gin, Echo, Chi |
+| Java | `.java` | ✓ | Spring MVC, JAX-RS |
+| C | `.c` | ✓ | — |
+| C++ | `.cpp`, `.cc`, `.cxx`, `.c++`, `.hpp`, `.hh`, `.hxx`, `.h` | ✓ | — |
+| C# | `.cs` | ✓ | ASP.NET attributes and minimal APIs |
+| Ruby | `.rb`, `.rake`, `.gemspec`, `Rakefile`, `Gemfile`, … | ✓ | Rails (including `resources`), Sinatra |
+| PHP | `.php`, `.phtml` | ✓ | Laravel, Symfony attributes |
+| Kotlin | `.kt`, `.kts` | ✓ | Spring |
+| Swift | `.swift` | ✓ | Vapor |
+| Scala | `.scala`, `.sc` | ✓ | — |
+| Dart | `.dart` | ✓ | — |
+| Elixir | `.ex`, `.exs` | ✓ | Phoenix (including nested `scope`) |
+| Lua | `.lua` | ✓ | — |
 
 Symbol kinds: `module`, `class`, `struct`, `enum`, `interface`, `trait`, `function`, `method`, `constant`, `variable`, `type_alias`, `macro`.
+
+Two details worth knowing:
+
+- **`.h` is parsed as C++.** That grammar accepts C, so a C++ header parses
+  correctly instead of failing on `class`, and a C header loses nothing.
+- **Some files are recognised by name**, not extension: `Rakefile`, `Gemfile`,
+  `Vagrantfile` and friends are Ruby.
 
 Files in other languages are ignored. They do not cause errors.
 
@@ -111,12 +133,14 @@ trace indexes source you wrote, not output you generate.
 
 - Anything your `.gitignore`, `.ignore` or `.traceignore` excludes.
 - Hidden directories (anything starting with `.`).
-- Tool and dependency directories: `node_modules`, `__pycache__`, `.venv`, `venv`, `.tox`, `.next`, `.nuxt`, `.svelte-kit`, `.turbo`, `.gradle`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `.cache`, `.idea`, and the version-control directories.
+- Tool and dependency directories: `node_modules`, `__pycache__`, `.venv`, `venv`, `.tox`, `.next`, `.nuxt`, `.svelte-kit`, `.turbo`, `.gradle`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `.cache`, `.idea`, `Pods`, `DerivedData`, `_build`, and the version-control directories.
 - Files larger than 2 MB, and files containing binary data.
 
 **Skipped only when they really are build output**
 
-`target`, `dist`, `build`, `out`, `coverage` and `vendor` are skipped at the project root, or when they sit next to a build manifest. A Java package named `build`, or a source directory called `out`, is still indexed.
+`target`, `dist`, `build`, `out`, `coverage`, `vendor`, `obj` and `deps` are skipped at the project root, or when they sit next to a build manifest (`Cargo.toml`, `package.json`, `go.mod`, `pom.xml`, `build.gradle`, `pyproject.toml`, `setup.py`, `composer.json`, `Gemfile`, `mix.exs`, `pubspec.yaml`, `build.sbt`, `Package.swift`, `CMakeLists.txt`). A Java package named `build`, or a source directory called `out`, is still indexed.
+
+`bin` is skipped only next to a .NET project or solution file, where it is always generated. Elsewhere it usually holds real tools, so it is indexed.
 
 Symbolic links are never followed, so a link loop cannot trap the walker.
 
