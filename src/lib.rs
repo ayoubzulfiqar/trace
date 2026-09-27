@@ -2,9 +2,10 @@
 //! Protocol.
 //!
 //! - Phase 1: Structural index — one tree-sitter pass per file extracts
-//!   symbols, imports, call edges and HTTP routes for Rust, Python,
-//!   TypeScript/JavaScript, Go and Java; the index is persisted in SQLite and
-//!   refreshed incrementally (`structural`, `scan`).
+//!   symbols, imports, call edges and HTTP routes for eighteen languages
+//!   (`tree_sitter_detector` holds the registry); the index is persisted in
+//!   SQLite, refreshed incrementally, and queried through name lookup tables
+//!   (`structural`, `scan`).
 //! - Phase 2: Constraint & guardrail engine — architectural invariants from
 //!   `.architectural-rules.json`/`.yaml` or `trace.toml`, evaluated against
 //!   proposed changes (`invariant`).
