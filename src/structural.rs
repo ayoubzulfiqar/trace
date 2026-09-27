@@ -591,6 +591,7 @@ impl<'a> Extractor<'a> {
                         Lang::Go => self.visit_go(node, &mut q),
                         Lang::Java => self.visit_java(node, &mut q),
                         Lang::C | Lang::Cpp => self.visit_c(node, &mut q),
+                        Lang::CSharp => self.visit_cs(node, &mut q),
                     }
                     stack.extend(scheduled.drain(..).rev());
                 }
@@ -1973,6 +1974,361 @@ impl<'a> Extractor<'a> {
         Some(self.text(ty).to_string())
     }
 
+    // ── C# ─────────────────────────────────────────────────────────────────
+
+    fn visit_cs<'t>(&mut self, node: Node<'t>, q: &mut Queue<'_, 't>) {
+        match node.kind() {
+            "using_directive" => {
+                let alias_node = node.child_by_field_name("name");
+                let alias = alias_node.map(|n| self.text(n));
+                // `using X;`, `using X.Y.Z;`, `using A = X.Y;` — the target is
+                // the last name that is not the alias.
+                let mut cursor = node.walk();
+                let mut target = None;
+                for child in node.named_children(&mut cursor) {
+                    if !matches!(child.kind(), "identifier" | "qualified_name") {
+                        continue;
+                    }
+                    if Some(child.id()) == alias_node.map(|n| n.id()) {
+                        continue;
+                    }
+                    target = Some(self.text(child).to_string());
+                }
+                let Some(path) = target else { return };
+                let local = alias
+                    .map(str::to_string)
+                    .unwrap_or_else(|| path.rsplit('.').next().unwrap_or(&path).to_string());
+                self.push_import_bound(node, &path, Vec::new(), vec![(local, path.clone())]);
+            }
+            "namespace_declaration" | "file_scoped_namespace_declaration" => {
+                let Some(name_node) = node.child_by_field_name("name") else {
+                    return;
+                };
+                let name = compact_expr(self.text(name_node));
+                self.push_symbol(
+                    node,
+                    name_node,
+                    &name,
+                    SymbolKind::Module,
+                    true,
+                    self.first_brace(node).or(Some(name_node.end_byte())),
+                );
+                self.push_scope(&name, ScopeKind::Module, Container::Plain, true);
+                // A file-scoped `namespace App;` has no body: its scope
+                // deliberately outlives this node and covers the rest of the
+                // file, so there is nothing to pop.
+                if let Some(body) = node.child_by_field_name("body") {
+                    q.visit(body);
+                    q.pop_scope();
+                }
+            }
+            "class_declaration"
+            | "interface_declaration"
+            | "record_declaration"
+            | "record_struct_declaration"
+            | "struct_declaration"
+            | "enum_declaration" => {
+                let Some(name_node) = node.child_by_field_name("name") else {
+                    return;
+                };
+                let name = self.text(name_node);
+                let (kind, container) = match node.kind() {
+                    "interface_declaration" => (SymbolKind::Interface, Container::Interface),
+                    "enum_declaration" => (SymbolKind::Enum, Container::Plain),
+                    "struct_declaration" | "record_struct_declaration" => {
+                        (SymbolKind::Struct, Container::Plain)
+                    }
+                    _ => (SymbolKind::Class, Container::Plain),
+                };
+                let exported = self.cs_is_public(node);
+                let end = node
+                    .child_by_field_name("body")
+                    .map(|b| b.start_byte())
+                    .or(Some(node.end_byte()));
+                self.push_symbol(node, name_node, name, kind, exported, end);
+                let prefix = self.cs_route_prefix(node);
+                self.push_scope(name, ScopeKind::Type, container, exported);
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.route_prefix = prefix;
+                }
+                match node.child_by_field_name("body") {
+                    Some(body) => q.visit(body),
+                    None => q.children(node),
+                }
+                q.pop_scope();
+            }
+            "method_declaration"
+            | "constructor_declaration"
+            | "destructor_declaration"
+            | "operator_declaration" => {
+                let Some(name_node) = node.child_by_field_name("name") else {
+                    return;
+                };
+                let name = self.text(name_node);
+                let kind = if self.in_type_scope() {
+                    SymbolKind::Method
+                } else {
+                    SymbolKind::Function
+                };
+                self.push_symbol(node, name_node, name, kind, self.cs_is_public(node), None);
+                self.cs_routes(node, name);
+                let caller = self.caller_name(name);
+                self.enter_callable(caller, q, |q| q.body_of(node));
+            }
+            "property_declaration" | "event_declaration" | "indexer_declaration" => {
+                let Some(name_node) = node.child_by_field_name("name") else {
+                    return;
+                };
+                let name = self.text(name_node);
+                let end = node
+                    .child_by_field_name("accessors")
+                    .map(|a| a.start_byte())
+                    .or(Some(node.end_byte()));
+                self.push_symbol(
+                    node,
+                    name_node,
+                    name,
+                    SymbolKind::Variable,
+                    self.cs_is_public(node),
+                    end,
+                );
+                q.children(node);
+            }
+            "field_declaration" | "event_field_declaration" => {
+                let kind = if self.cs_has_modifier(node, "const") {
+                    SymbolKind::Constant
+                } else {
+                    SymbolKind::Variable
+                };
+                let exported = self.cs_is_public(node);
+                let mut declarators = Vec::new();
+                collect_kinds(node, &["variable_declarator"], 2, &mut declarators);
+                for declarator in declarators {
+                    if let Some(name_node) = declarator.child_by_field_name("name") {
+                        let name = self.text(name_node);
+                        self.push_symbol(
+                            node,
+                            name_node,
+                            name,
+                            kind,
+                            exported,
+                            Some(declarator.end_byte()),
+                        );
+                    }
+                }
+                q.children(node);
+            }
+            "enum_member_declaration" => {
+                if let Some(name_node) = node.child_by_field_name("name") {
+                    let name = self.text(name_node);
+                    self.push_symbol(
+                        node,
+                        name_node,
+                        name,
+                        SymbolKind::Constant,
+                        true,
+                        Some(node.end_byte()),
+                    );
+                }
+            }
+            "delegate_declaration" => {
+                if let Some(name_node) = node.child_by_field_name("name") {
+                    let name = self.text(name_node);
+                    self.push_symbol(
+                        node,
+                        name_node,
+                        name,
+                        SymbolKind::TypeAlias,
+                        self.cs_is_public(node),
+                        Some(node.end_byte()),
+                    );
+                }
+            }
+            "invocation_expression" => {
+                if let Some(func) = node.child_by_field_name("function") {
+                    match func.kind() {
+                        "identifier" | "generic_name" => {
+                            let name = self.cs_simple_name(func);
+                            self.push_call(node, &name, None);
+                        }
+                        "member_access_expression" => {
+                            if let Some(name_node) = func.child_by_field_name("name") {
+                                let name = self.cs_simple_name(name_node);
+                                let receiver = self
+                                    .field_text(func, "expression")
+                                    .map(compact_expr)
+                                    .unwrap_or_default();
+                                self.push_call(
+                                    node,
+                                    &name,
+                                    (!receiver.is_empty()).then_some(receiver.as_str()),
+                                );
+                                self.cs_minimal_api_route(node, &name);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                q.children(node);
+            }
+            "object_creation_expression" => {
+                if let Some(ty) = self.field_text(node, "type") {
+                    let ty = ty.split('<').next().unwrap_or(ty);
+                    let ty = ty.rsplit('.').next().unwrap_or(ty).trim();
+                    self.push_call(node, ty, Some("new"));
+                }
+                q.children(node);
+            }
+            "comment"
+            | "string_literal"
+            | "verbatim_string_literal"
+            | "raw_string_literal"
+            | "character_literal" => {}
+            _ => q.children(node),
+        }
+    }
+
+    /// `List<T>` → `List`, `Foo` → `Foo`.
+    fn cs_simple_name(&self, node: Node) -> String {
+        let text = self.text(node);
+        text.split('<').next().unwrap_or(text).trim().to_string()
+    }
+
+    fn cs_has_modifier(&self, node: Node, wanted: &str) -> bool {
+        let mut cursor = node.walk();
+        let found = node
+            .named_children(&mut cursor)
+            .any(|c| c.kind() == "modifier" && self.text(c) == wanted);
+        found
+    }
+
+    /// C# defaults to `internal` at namespace level and `private` inside a
+    /// type, so only an explicit `public` counts as visible.
+    fn cs_is_public(&self, node: Node) -> bool {
+        self.cs_has_modifier(node, "public")
+            || (self.container() == Container::Interface && !self.cs_has_modifier(node, "private"))
+    }
+
+    /// `[Attr(...)]` attributes on a declaration, by short name.
+    fn cs_attributes<'t>(&self, node: Node<'t>) -> Vec<(String, Node<'t>)> {
+        let mut cursor = node.walk();
+        let lists: Vec<Node> = node
+            .named_children(&mut cursor)
+            .filter(|c| c.kind() == "attribute_list")
+            .collect();
+        let mut out = Vec::new();
+        for list in lists {
+            let mut inner = list.walk();
+            for attribute in list.named_children(&mut inner) {
+                if attribute.kind() != "attribute" {
+                    continue;
+                }
+                if let Some(name) = self.field_text(attribute, "name") {
+                    let short = name.rsplit('.').next().unwrap_or(name);
+                    out.push((short.to_string(), attribute));
+                }
+            }
+        }
+        out
+    }
+
+    /// The first positional string argument of an attribute — the route
+    /// template. A named argument (`Name = "x"`) is not one.
+    fn cs_attribute_string(&self, attribute: Node) -> Option<String> {
+        // The argument list is not a named field in this grammar.
+        let mut outer = attribute.walk();
+        let args = attribute
+            .named_children(&mut outer)
+            .find(|c| c.kind() == "attribute_argument_list")?;
+        let mut cursor = args.walk();
+        for arg in args.named_children(&mut cursor) {
+            let text = self.text(arg).trim();
+            if text.contains('=') {
+                continue;
+            }
+            let text = text.trim_start_matches('@').trim_start_matches('$');
+            if text.starts_with('"') {
+                return Some(string_literal_value(text));
+            }
+        }
+        None
+    }
+
+    fn cs_route_prefix(&self, node: Node) -> Option<String> {
+        self.cs_attributes(node)
+            .into_iter()
+            .find(|(name, _)| name == "Route" || name == "RoutePrefix")
+            .and_then(|(_, attribute)| self.cs_attribute_string(attribute))
+            // `[Route("api/[controller]")]` is filled in from the class name.
+            .map(|path| path.replace("[controller]", ""))
+    }
+
+    /// ASP.NET attribute routing: `[HttpGet("{id}")]` under a class `[Route]`.
+    fn cs_routes(&mut self, method: Node, name: &str) {
+        let prefix = self
+            .scopes
+            .last()
+            .and_then(|s| s.route_prefix.clone())
+            .unwrap_or_default();
+        let attributes = self.cs_attributes(method);
+        for (attribute_name, attribute) in &attributes {
+            let verb = match attribute_name.as_str() {
+                "HttpGet" => "GET",
+                "HttpPost" => "POST",
+                "HttpPut" => "PUT",
+                "HttpPatch" => "PATCH",
+                "HttpDelete" => "DELETE",
+                "HttpHead" => "HEAD",
+                "HttpOptions" => "OPTIONS",
+                "Route" => "ANY",
+                _ => continue,
+            };
+            let path = self.cs_attribute_string(*attribute).unwrap_or_default();
+            self.facts.routes.push(Route {
+                method: verb.to_string(),
+                path: join_route(&prefix, &path),
+                handler: self.qualify(name),
+                file: Arc::clone(&self.path),
+                line: method.start_position().row + 1,
+            });
+        }
+    }
+
+    /// Minimal APIs: `app.MapGet("/users", handler)`.
+    fn cs_minimal_api_route(&mut self, call: Node, name: &str) {
+        let verb = match name {
+            "MapGet" => "GET",
+            "MapPost" => "POST",
+            "MapPut" => "PUT",
+            "MapPatch" => "PATCH",
+            "MapDelete" => "DELETE",
+            _ => return,
+        };
+        let Some(args) = call.child_by_field_name("arguments") else {
+            return;
+        };
+        let mut cursor = args.walk();
+        let Some(first) = args.named_children(&mut cursor).next() else {
+            return;
+        };
+        let text = self.text(first).trim().trim_start_matches('@');
+        if !text.starts_with('"') {
+            return;
+        }
+        let handler = self
+            .callers
+            .last()
+            .cloned()
+            .unwrap_or_else(|| MODULE_SCOPE.to_string());
+        self.facts.routes.push(Route {
+            method: verb.to_string(),
+            path: string_literal_value(text),
+            handler,
+            file: Arc::clone(&self.path),
+            line: call.start_position().row + 1,
+        });
+    }
+
     // ── C / C++ ────────────────────────────────────────────────────────────
     //
     // One visitor for both: every C construct is also a C++ construct, and
@@ -2848,9 +3204,9 @@ fn extract_routes(lang: Lang, rel: &Arc<str>, text: &str, routes: &mut Vec<Route
         Lang::TypeScript | Lang::Tsx | Lang::JavaScript => es_routes(rel, text, routes, &lines),
         Lang::Python => python_routes(rel, text, routes, &lines),
         Lang::Go => go_routes(rel, text, routes, &lines),
-        // Java routes come from annotations during the AST walk; C and C++ have
-        // no dominant framework convention to key on.
-        Lang::Java | Lang::C | Lang::Cpp => {}
+        // Java and C# routes come from attributes during the AST walk; C and
+        // C++ have no dominant framework convention to key on.
+        Lang::Java | Lang::CSharp | Lang::C | Lang::Cpp => {}
     }
 }
 
@@ -4143,6 +4499,7 @@ impl<'g> Resolver<'g> {
             Lang::Go => self.resolve_go(&imp.to_module),
             Lang::Java => self.resolve_java(&imp.to_module),
             Lang::C | Lang::Cpp => self.resolve_c(&imp.from_file, &imp.to_module),
+            Lang::CSharp => self.resolve_dotted(&imp.to_module, &["cs"]),
         }
     }
 
@@ -4312,10 +4669,15 @@ impl<'g> Resolver<'g> {
 
     /// Map a dotted namespace path (`com.x.Foo`, `App.Data.User`) to the file
     /// declaring it, by matching the tail of the path against real paths.
-    /// The source root (`src/main/java`, `lib`, …) does not have to be known.
+    ///
+    /// The source root (`src/main/java`, `lib`, …) does not have to be known,
+    /// and leading namespace segments are dropped one at a time because a root
+    /// namespace is often a project name rather than a directory. Matching on
+    /// the bare file name is the last resort and only counts when it is
+    /// unambiguous.
     fn resolve_dotted(&self, spec: &str, exts: &[&str]) -> Option<String> {
-        let spec = spec.trim_end_matches("._").trim();
-        if spec.is_empty() || spec.ends_with(".*") || spec.ends_with('*') {
+        let spec = spec.trim();
+        if spec.is_empty() || spec.ends_with('*') {
             return None;
         }
         let index = self.basenames();
@@ -4325,10 +4687,18 @@ impl<'g> Resolver<'g> {
             if take == 0 {
                 continue;
             }
+            let parts = &segs[..take];
             for ext in exts {
-                let path = format!("{}.{ext}", segs[..take].join("/"));
-                let base = format!("{}.{ext}", segs[take - 1]);
-                if let Some(candidates) = index.get(base.as_str()) {
+                let base = format!("{}.{ext}", parts[take - 1]);
+                let Some(candidates) = index.get(base.as_str()) else {
+                    continue;
+                };
+                for skip in 0..parts.len() {
+                    let path = format!("{}.{ext}", parts[skip..].join("/"));
+                    let bare = skip + 1 == parts.len();
+                    if bare && candidates.len() > 1 {
+                        break;
+                    }
                     if let Some(found) = candidates
                         .iter()
                         .find(|c| **c == path || c.ends_with(&format!("/{path}")))
@@ -4820,6 +5190,193 @@ public class Svc {
         assert_eq!(route("GET", "/api/users/{id}").unwrap().handler, "Svc.get");
         assert!(route("POST", "/api/users").is_some());
         assert!(route("PUT", "/api/legacy").is_some());
+    }
+
+    // ── C# ──
+
+    #[test]
+    fn csharp_types_members_usings_and_calls() {
+        let code = r#"
+using System;
+using System.Collections.Generic;
+using Data = App.Database;
+using static System.Math;
+
+namespace App.Api;
+
+public interface IUserService {
+    Task<User> Find(int id);
+}
+
+public class UsersController : ControllerBase {
+    public const int MaxPageSize = 100;
+    private readonly IUserService _service;
+    public string Name { get; set; }
+
+    public UsersController(IUserService service) {
+        _service = service;
+    }
+
+    public async Task<User> Get(int id) {
+        var user = await _service.Find(id);
+        Console.WriteLine(user);
+        return new User(id);
+    }
+
+    private void Audit() { }
+}
+
+public record User(int Id);
+public struct Point { public int X; }
+public enum Role { Admin, Guest }
+public delegate void Notify(string message);
+"#;
+        let facts = extract_with_lang("src/Api/UsersController.cs", Lang::CSharp, code);
+        assert_eq!(facts.language, Some(Lang::CSharp));
+
+        assert_eq!(sym(&facts, "App.Api").kind, SymbolKind::Module);
+        assert_eq!(sym(&facts, "IUserService").kind, SymbolKind::Interface);
+        assert_eq!(sym(&facts, "UsersController").kind, SymbolKind::Class);
+        assert_eq!(
+            sym(&facts, "User").kind,
+            SymbolKind::Class,
+            "a record is a class"
+        );
+        assert_eq!(sym(&facts, "Point").kind, SymbolKind::Struct);
+        assert_eq!(sym(&facts, "Role").kind, SymbolKind::Enum);
+        assert_eq!(sym(&facts, "Admin").kind, SymbolKind::Constant);
+        assert_eq!(sym(&facts, "Notify").kind, SymbolKind::TypeAlias);
+        assert_eq!(sym(&facts, "MaxPageSize").kind, SymbolKind::Constant);
+        assert_eq!(sym(&facts, "_service").kind, SymbolKind::Variable);
+        assert_eq!(sym(&facts, "Name").kind, SymbolKind::Variable, "a property");
+
+        // A file-scoped namespace covers everything after it.
+        assert_eq!(
+            sym(&facts, "UsersController").parent.as_deref(),
+            Some("App.Api")
+        );
+        assert_eq!(sym(&facts, "Get").kind, SymbolKind::Method);
+        assert_eq!(
+            sym(&facts, "Get").parent.as_deref(),
+            Some("App.Api.UsersController")
+        );
+        assert!(sym(&facts, "Get").exported);
+        assert!(!sym(&facts, "Audit").exported, "private is not exported");
+        assert!(!sym(&facts, "_service").exported);
+        assert!(
+            sym(&facts, "Find").exported,
+            "interface members are implicitly public"
+        );
+
+        let imports: Vec<(&str, Vec<(&str, &str)>)> = facts
+            .imports
+            .iter()
+            .map(|i| {
+                (
+                    i.to_module.as_str(),
+                    i.bindings
+                        .iter()
+                        .map(|(l, f)| (l.as_str(), f.as_str()))
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            imports,
+            vec![
+                ("System", vec![("System", "System")]),
+                (
+                    "System.Collections.Generic",
+                    vec![("Generic", "System.Collections.Generic")]
+                ),
+                ("App.Database", vec![("Data", "App.Database")]),
+                ("System.Math", vec![("Math", "System.Math")]),
+            ],
+            "an alias binds the local name it introduces"
+        );
+
+        assert!(has_call(&facts, "App.Api.UsersController.Get", "Find"));
+        assert!(has_call(&facts, "App.Api.UsersController.Get", "WriteLine"));
+        assert!(has_call(&facts, "App.Api.UsersController.Get", "User"));
+        let find = facts
+            .call_edges
+            .iter()
+            .find(|e| e.callee == "Find")
+            .expect("call to Find");
+        assert_eq!(find.qualifier.as_deref(), Some("_service"));
+    }
+
+    #[test]
+    fn aspnet_attribute_and_minimal_api_routes() {
+        let code = r#"
+[ApiController]
+[Route("api/users")]
+public class UsersController : ControllerBase {
+    [HttpGet]
+    public IActionResult List() => Ok();
+
+    [HttpGet("{id}", Name = "GetUser")]
+    public IActionResult Get(int id) => Ok();
+
+    [HttpPost]
+    public IActionResult Create() => Ok();
+
+    [HttpDelete("{id}/hard")]
+    public IActionResult Remove(int id) => Ok();
+}
+
+public class Startup {
+    public void Configure(WebApplication app) {
+        app.MapGet("/health", () => "ok");
+        app.MapPost("/webhooks/stripe", HandleStripe);
+    }
+}
+"#;
+        let facts = extract_with_lang("src/Controllers.cs", Lang::CSharp, code);
+        let routes: Vec<(&str, &str, &str)> = facts
+            .routes
+            .iter()
+            .map(|r| (r.method.as_str(), r.path.as_str(), r.handler.as_str()))
+            .collect();
+        assert_eq!(
+            routes,
+            vec![
+                ("GET", "/api/users", "UsersController.List"),
+                ("GET", "/api/users/{id}", "UsersController.Get"),
+                ("POST", "/api/users", "UsersController.Create"),
+                ("DELETE", "/api/users/{id}/hard", "UsersController.Remove"),
+                ("GET", "/health", "Startup.Configure"),
+                ("POST", "/webhooks/stripe", "Startup.Configure"),
+            ]
+        );
+    }
+
+    #[test]
+    fn csharp_usings_resolve_to_repository_files() {
+        let graph = graph_of(&[
+            (
+                "src/Api/UsersController.cs",
+                "using App.Data;\nusing App.Data.UserStore;\nusing System.Text;\n",
+            ),
+            (
+                "src/Data/UserStore.cs",
+                "namespace App.Data;\npublic class UserStore {}\n",
+            ),
+        ]);
+        let resolver = Resolver::new(&graph);
+        let resolved: Vec<Option<String>> = graph
+            .file("src/Api/UsersController.cs")
+            .expect("indexed")
+            .facts
+            .imports
+            .iter()
+            .map(|i| resolver.resolve(i))
+            .collect();
+        assert_eq!(
+            resolved,
+            vec![None, Some("src/Data/UserStore.cs".to_string()), None,],
+            "a namespace maps to the file declaring the type, not to the namespace itself"
+        );
     }
 
     // ── C / C++ ──

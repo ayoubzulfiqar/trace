@@ -22,6 +22,7 @@ pub enum Lang {
     Java,
     C,
     Cpp,
+    CSharp,
 }
 
 /// One row of the registry.
@@ -59,6 +60,8 @@ const SPECS: &[Spec] = &[
     // correctly and a C header loses nothing.
     Spec { lang: Lang::Cpp, name: "C++", exts: &["cpp", "cc", "cxx", "c++", "hpp", "hh", "hxx", "h"], sep: "::",
            grammar: || tree_sitter_cpp::LANGUAGE.into() },
+    Spec { lang: Lang::CSharp, name: "C#", exts: &["cs"], sep: ".",
+           grammar: || tree_sitter_c_sharp::LANGUAGE.into() },
 ];
 
 /// Every supported language, in display order.
@@ -72,6 +75,7 @@ pub const ALL: &[Lang] = &[
     Lang::Java,
     Lang::C,
     Lang::Cpp,
+    Lang::CSharp,
 ];
 
 impl Lang {
@@ -163,6 +167,7 @@ mod tests {
         // A header is parsed as C++ whichever language wrote it.
         assert_eq!(Lang::from_ext("h"), Some(Lang::Cpp));
         assert_eq!(Lang::from_ext("hpp"), Some(Lang::Cpp));
+        assert_eq!(Lang::from_ext("cs"), Some(Lang::CSharp));
     }
 
     #[test]
