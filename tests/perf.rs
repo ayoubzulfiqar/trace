@@ -84,6 +84,29 @@ fn query_performance() {
         build.elapsed()
     );
 
+    // Each lookup table is built by the first query that needs it. Measure
+    // those builds on their own rather than smearing them across whichever
+    // query happens to come first.
+    println!("\nbuilding the lookup tables (once per change to the file set):");
+    for (label, build) in [
+        (
+            "callees of a name",
+            &(|g: &StructuralGraph| {
+                assert!(!g.find_callers("callee_1").is_empty());
+            }) as &dyn Fn(&StructuralGraph),
+        ),
+        ("calls from a name", &|g: &StructuralGraph| {
+            assert!(!g.find_callees("handler_1_1", None).is_empty());
+        }),
+        ("symbol definitions", &|g: &StructuralGraph| {
+            assert!(!g.definitions("handler_1_1").is_empty());
+        }),
+    ] {
+        let start = Instant::now();
+        build(&graph);
+        println!("  {label:<44} {:>10.3?}", start.elapsed());
+    }
+
     println!("\nqueries (mean of 20):");
     let exact = time("find_symbols exact name", 20, || {
         graph.find_symbols(&SymbolQuery {

@@ -2762,11 +2762,101 @@ pub struct IndexedFile {
 }
 
 /// The full structural graph for one repository.
+///
+/// `files` is private so that every mutation goes through a method that drops
+/// [`QueryIndex`]: a lookup table that silently goes stale is worse than no
+/// lookup table at all.
 #[derive(Debug, Clone, Default)]
 pub struct StructuralGraph {
-    pub files: BTreeMap<String, IndexedFile>,
+    files: BTreeMap<String, IndexedFile>,
     /// Go modules found during the walk: (directory, module path from go.mod).
     pub go_modules: Vec<(String, String)>,
+    /// Exact-name lookup tables, built on first use after a change.
+    index: QueryIndex,
+}
+
+/// Where one fact lives: the file's ordinal position in
+/// [`StructuralGraph::files`] iteration order, plus its position in that
+/// file's symbol or call-edge list.
+///
+/// Ordinals rather than paths, so resolving a hit costs no string comparison.
+/// They are only valid while the file set is unchanged, which is exactly when
+/// the index is dropped.
+#[derive(Debug, Clone, Copy)]
+struct Loc {
+    file: u32,
+    idx: u32,
+}
+
+/// FNV-1a, for the index's short identifier keys. The tables hash every
+/// symbol name and call edge in the repository, where SipHash's per-key setup
+/// dominates the work.
+#[derive(Debug, Clone, Copy)]
+struct NameHasher(u64);
+
+impl Default for NameHasher {
+    fn default() -> Self {
+        NameHasher(0xCBF2_9CE4_8422_2325)
+    }
+}
+
+impl std::hash::Hasher for NameHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for b in bytes {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        self.0 = h;
+    }
+}
+
+type NameMap<V> = HashMap<Box<str>, V, std::hash::BuildHasherDefault<NameHasher>>;
+
+/// Exact-name lookup tables over the whole graph.
+///
+/// Without these, every `find_callers` walked all call edges and every
+/// `definitions` walked all symbols. Each table is built on first use and all
+/// of them are dropped by any change to the file set, so a session that only
+/// searches symbols never pays to index call edges.
+#[derive(Debug, Clone, Default)]
+struct QueryIndex {
+    paths: OnceLock<Vec<Box<str>>>,
+    /// Symbol name (as written) → definitions.
+    symbols: OnceLock<NameMap<Vec<Loc>>>,
+    /// Call edge callee → call sites.
+    by_callee: OnceLock<NameMap<Vec<Loc>>>,
+    /// Last segment of a call edge's caller → calls made from it.
+    by_caller: OnceLock<NameMap<Vec<Loc>>>,
+}
+
+/// Group every key a file contributes by name, recording where it came from.
+fn build_locs<'a, I: Iterator<Item = &'a str>>(
+    files: &'a BTreeMap<String, IndexedFile>,
+    keys: impl Fn(&'a FileFacts) -> I,
+) -> NameMap<Vec<Loc>> {
+    let mut map: NameMap<Vec<Loc>> = NameMap::default();
+    for (ordinal, file) in files.values().enumerate() {
+        for (idx, key) in keys(&file.facts).enumerate() {
+            let loc = Loc {
+                file: ordinal as u32,
+                idx: idx as u32,
+            };
+            // Probe before inserting: `entry` would need an owned key, which
+            // means an allocation per fact rather than per distinct name.
+            match map.get_mut(key) {
+                Some(locs) => locs.push(loc),
+                None => {
+                    map.insert(key.into(), vec![loc]);
+                }
+            }
+        }
+    }
+    map
 }
 
 /// Aggregate counts over the graph.
@@ -2818,13 +2908,171 @@ impl StructuralGraph {
     /// Insert (or replace) one file's facts, without fingerprint data.
     pub fn merge_file(&mut self, rel: &str, mut facts: FileFacts) {
         facts.set_path(rel);
-        self.files.insert(
+        self.insert_file(
             rel.to_string(),
             IndexedFile {
                 facts,
                 ..Default::default()
             },
         );
+    }
+
+    /// One indexed file, if it is in the graph.
+    pub fn file(&self, rel: &str) -> Option<&IndexedFile> {
+        self.files.get(rel)
+    }
+
+    pub fn contains_file(&self, rel: &str) -> bool {
+        self.files.contains_key(rel)
+    }
+
+    /// Is any indexed file inside directory `dir`? Answered by a range scan
+    /// rather than a walk of every path.
+    pub fn has_files_under(&self, dir: &str) -> bool {
+        let prefix = format!("{}/", dir.trim_end_matches('/'));
+        self.files
+            .range(prefix.clone()..)
+            .next()
+            .is_some_and(|(k, _)| k.starts_with(&prefix))
+    }
+
+    pub fn file_count(&self) -> usize {
+        self.files.len()
+    }
+
+    /// Indexed paths, in sorted order.
+    pub fn file_paths(&self) -> impl Iterator<Item = &str> + '_ {
+        self.files.keys().map(String::as_str)
+    }
+
+    /// Every indexed file with its path, in sorted order.
+    pub fn files(&self) -> impl Iterator<Item = (&str, &IndexedFile)> + '_ {
+        self.files.iter().map(|(rel, f)| (rel.as_str(), f))
+    }
+
+    /// Insert or replace one file, invalidating the lookup tables.
+    pub fn insert_file(&mut self, rel: String, entry: IndexedFile) {
+        self.files.insert(rel, entry);
+        self.index = QueryIndex::default();
+    }
+
+    /// Drop one file, invalidating the lookup tables.
+    pub fn remove_file(&mut self, rel: &str) -> bool {
+        let removed = self.files.remove(rel).is_some();
+        if removed {
+            self.index = QueryIndex::default();
+        }
+        removed
+    }
+
+    /// Replace the whole graph (loading the persisted cache).
+    pub fn replace_files(&mut self, entries: impl IntoIterator<Item = (String, IndexedFile)>) {
+        self.files = entries.into_iter().collect();
+        self.index = QueryIndex::default();
+    }
+
+    pub fn clear(&mut self) {
+        self.files.clear();
+        self.index = QueryIndex::default();
+    }
+
+    /// Record that a file was touched but its content is unchanged. This moves
+    /// no facts, so the lookup tables stay valid.
+    pub fn set_fingerprint(&mut self, rel: &str, mtime_ns: i64, size: u64) {
+        if let Some(entry) = self.files.get_mut(rel) {
+            entry.mtime_ns = mtime_ns;
+            entry.size = size;
+        }
+    }
+
+    /// Definitions of `name`, or `None` when the repository has none.
+    fn symbol_locs(&self, name: &str) -> Option<&[Loc]> {
+        self.index
+            .symbols
+            .get_or_init(|| {
+                build_locs(&self.files, |facts| {
+                    facts.symbols.iter().map(|s| s.name.as_str())
+                })
+            })
+            .get(name)
+            .map(Vec::as_slice)
+    }
+
+    /// Call sites of `callee`.
+    fn callee_locs(&self, callee: &str) -> Option<&[Loc]> {
+        self.index
+            .by_callee
+            .get_or_init(|| {
+                build_locs(&self.files, |facts| {
+                    facts.call_edges.iter().map(|e| e.callee.as_str())
+                })
+            })
+            .get(callee)
+            .map(Vec::as_slice)
+    }
+
+    /// Calls made from callables whose last name segment is `caller`.
+    fn caller_locs(&self, caller: &str) -> Option<&[Loc]> {
+        self.index
+            .by_caller
+            .get_or_init(|| {
+                build_locs(&self.files, |facts| {
+                    facts.call_edges.iter().map(|e| last_segment(&e.caller))
+                })
+            })
+            .get(caller)
+            .map(Vec::as_slice)
+    }
+
+    fn paths(&self) -> &[Box<str>] {
+        self.index
+            .paths
+            .get_or_init(|| self.files.keys().map(|rel| rel.as_str().into()).collect())
+    }
+
+    /// Resolve recorded positions back to facts.
+    ///
+    /// Two strategies, because neither wins everywhere: looking each hit up by
+    /// path costs a map probe per hit, while walking the files in lockstep with
+    /// the (ascending) hits costs one pass over the whole file set. Few hits
+    /// take the probe; many take the merge join.
+    fn resolve_locs<'g, T: 'g>(
+        &'g self,
+        locs: &'g [Loc],
+        pick: impl Fn(&'g FileFacts, usize) -> Option<&'g T> + 'g,
+    ) -> Box<dyn Iterator<Item = &'g T> + 'g> {
+        const PROBE_COST: usize = 16;
+        if locs.len().saturating_mul(PROBE_COST) < self.files.len() {
+            let paths = self.paths();
+            return Box::new(locs.iter().filter_map(move |loc| {
+                let file = self.files.get(&**paths.get(loc.file as usize)?)?;
+                pick(&file.facts, loc.idx as usize)
+            }));
+        }
+        let mut files = self.files.values().enumerate();
+        let mut current = files.next();
+        Box::new(locs.iter().filter_map(move |loc| {
+            loop {
+                let (ordinal, file) = current?;
+                match (ordinal as u32).cmp(&loc.file) {
+                    std::cmp::Ordering::Equal => {
+                        return pick(&file.facts, loc.idx as usize);
+                    }
+                    // Behind: advance. Ahead: the index disagrees with the
+                    // file set, which invalidation is supposed to prevent.
+                    std::cmp::Ordering::Less => current = files.next(),
+                    std::cmp::Ordering::Greater => return None,
+                }
+            }
+        }))
+    }
+
+    fn symbols_at<'g>(&'g self, locs: &'g [Loc]) -> impl Iterator<Item = &'g Symbol> {
+        self.resolve_locs(locs, |facts, idx| facts.symbols.get(idx))
+    }
+
+    fn edges_at<'g>(&'g self, locs: &'g [Loc]) -> impl Iterator<Item = &'g CallEdge> {
+        self.resolve_locs(locs, |facts, idx| facts.call_edges.get(idx))
     }
 
     pub fn symbols(&self) -> impl Iterator<Item = &Symbol> {
@@ -2925,8 +3173,10 @@ impl StructuralGraph {
     /// Where a (possibly qualified) name is defined.
     pub fn definitions(&self, name: &str) -> Vec<&Symbol> {
         let (qualifier, simple) = split_qualified(name);
-        self.symbols()
-            .filter(|s| s.name == simple)
+        let Some(locs) = self.symbol_locs(simple) else {
+            return Vec::new();
+        };
+        self.symbols_at(locs)
             .filter(|s| match qualifier {
                 None => true,
                 Some(q) => s
@@ -2943,8 +3193,10 @@ impl StructuralGraph {
     /// values of unknown type; calls through a *different* type are dropped.
     pub fn find_callers(&self, symbol: &str) -> Vec<(&CallEdge, CallMatch)> {
         let (qualifier, name) = split_qualified(symbol);
-        self.call_edges()
-            .filter(|e| e.callee == name)
+        let Some(locs) = self.callee_locs(name) else {
+            return Vec::new();
+        };
+        self.edges_at(locs)
             .filter_map(|e| match qualifier {
                 None => Some((e, CallMatch::Name)),
                 Some(q) => classify_call(e, q).map(|m| (e, m)),
@@ -2958,15 +3210,14 @@ impl StructuralGraph {
         let qualified = wanted.contains("::");
         let wanted_last = last_segment(&wanted);
         let suffix = format!("::{wanted}");
-        self.call_edges()
+        // Every match — qualified or not — shares the caller's last segment,
+        // which is exactly how the table is keyed.
+        let Some(locs) = self.caller_locs(wanted_last) else {
+            return Vec::new();
+        };
+        self.edges_at(locs)
             .filter(|e| file.is_none_or(|f| &*e.from_file == f))
             .filter(|e| {
-                // Every match — qualified or not — needs the caller's last
-                // segment. Checking it first keeps the common miss allocation
-                // free, and only a name match pays for normalising the caller.
-                if last_segment(&e.caller) != wanted_last {
-                    return false;
-                }
                 if !qualified {
                     return true;
                 }
@@ -2984,11 +3235,7 @@ impl StructuralGraph {
         let target = normalize_rel(target);
         let resolver = Resolver::new(self);
         let is_file = self.files.contains_key(&target);
-        let is_dir = !is_file
-            && self
-                .files
-                .keys()
-                .any(|k| k.starts_with(&format!("{}/", target.trim_end_matches('/'))));
+        let is_dir = !is_file && self.has_files_under(&target);
         let mut hits = Vec::new();
         for imp in self.imports() {
             if is_file || is_dir {
@@ -3244,17 +3491,29 @@ pub fn normalize_qualified(name: &str) -> String {
 }
 
 /// Split `Type::method` / `obj.method` into (qualifier, name).
+///
+/// One reverse pass: this runs per call edge in the hot query paths, where
+/// three separate `rfind`s meant three passes over every caller name.
 pub fn split_qualified(name: &str) -> (Option<&str>, &str) {
     let name = name.trim();
-    let candidates = [
-        name.rfind("::").map(|i| (i, 2)),
-        name.rfind('.').map(|i| (i, 1)),
-        name.rfind('#').map(|i| (i, 1)),
-    ];
-    match candidates.into_iter().flatten().max_by_key(|(i, _)| *i) {
-        Some((i, len)) if i > 0 && i + len < name.len() => (Some(&name[..i]), &name[i + len..]),
-        _ => (None, name),
+    let bytes = name.as_bytes();
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        // The rightmost separator wins, and a separator at either end means
+        // the name is not qualified.
+        let cut = match bytes[i] {
+            b'.' | b'#' => i,
+            b':' if i > 0 && bytes[i - 1] == b':' => i - 1,
+            _ => continue,
+        };
+        return if cut > 0 && i + 1 < bytes.len() {
+            (Some(&name[..cut]), &name[i + 1..])
+        } else {
+            (None, name)
+        };
     }
+    (None, name)
 }
 
 fn last_segment(path: &str) -> &str {
@@ -4404,6 +4663,86 @@ public class Svc {
             Some("src/main/java/com/x/model/User.java")
         );
         assert_eq!(graph.find_importers("internal/store/store.go").len(), 1);
+    }
+
+    #[test]
+    fn query_index_follows_every_change_to_the_file_set() {
+        let mut graph = graph_of(&[("a.rs", "fn one() { helper(); }")]);
+        assert_eq!(graph.find_callers("helper").len(), 1);
+        assert_eq!(graph.definitions("one").len(), 1);
+
+        // Added facts are visible to the next query.
+        graph.merge_file("b.rs", extract_file("b.rs", "fn two() { helper(); }"));
+        assert_eq!(graph.find_callers("helper").len(), 2);
+        assert_eq!(graph.find_callees("two", None).len(), 1);
+
+        // Removed facts disappear from it.
+        assert!(graph.remove_file("a.rs"));
+        assert_eq!(graph.find_callers("helper").len(), 1);
+        assert!(graph.definitions("one").is_empty());
+        assert_eq!(graph.definitions("two").len(), 1);
+        assert!(!graph.remove_file("a.rs"), "removing twice is not a change");
+
+        // A touched file moves no facts, so queries keep working.
+        graph.set_fingerprint("b.rs", 42, 7);
+        assert_eq!(graph.file("b.rs").expect("still indexed").mtime_ns, 42);
+        assert_eq!(graph.find_callees("two", None).len(), 1);
+
+        // Wholesale replacement and clearing too.
+        graph.replace_files(vec![(
+            "c.rs".to_string(),
+            IndexedFile {
+                facts: extract_file("c.rs", "fn three() { helper(); }"),
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(graph.find_callers("helper").len(), 1);
+        assert_eq!(graph.definitions("three").len(), 1);
+        graph.clear();
+        assert!(graph.find_callers("helper").is_empty());
+        assert!(graph.definitions("three").is_empty());
+        assert_eq!(graph.file_count(), 0);
+    }
+
+    #[test]
+    fn indexed_queries_return_hits_in_file_order() {
+        // Both resolution strategies must agree with a plain scan; the hit
+        // count decides which one runs, so exercise a spread of them.
+        let graph = graph_of(&[
+            ("a.rs", "fn a1() { target(); }\nfn a2() { target(); }\n"),
+            ("b.rs", "fn b1() { target(); }\n"),
+            ("c.rs", "fn c1() { other(); }\n"),
+            ("d.rs", "fn d1() { target(); }\n"),
+        ]);
+        let files: Vec<&str> = graph
+            .find_callers("target")
+            .iter()
+            .map(|(e, _)| &*e.from_file)
+            .collect();
+        assert_eq!(files, vec!["a.rs", "a.rs", "b.rs", "d.rs"]);
+        let mut scanned: Vec<&str> = graph
+            .call_edges()
+            .filter(|e| e.callee == "target")
+            .map(|e| &*e.from_file)
+            .collect();
+        scanned.sort();
+        assert_eq!(files, scanned, "index and scan must agree");
+        assert!(graph.find_callers("nothing_here").is_empty());
+    }
+
+    #[test]
+    fn has_files_under_matches_directories_only() {
+        let graph = graph_of(&[
+            ("src/api/handler.rs", "fn h() {}"),
+            ("src/api_v2.rs", "fn v() {}"),
+        ]);
+        assert!(graph.has_files_under("src"));
+        assert!(graph.has_files_under("src/api"));
+        assert!(graph.has_files_under("src/api/"));
+        assert!(!graph.has_files_under("src/ap"));
+        assert!(!graph.has_files_under("srcx"));
+        // A file is not a directory containing itself.
+        assert!(!graph.has_files_under("src/api_v2.rs"));
     }
 
     #[test]

@@ -262,16 +262,13 @@ impl Changes {
     /// Apply the delta to `graph` (consumes it: no facts are cloned).
     pub fn apply(self, graph: &mut StructuralGraph) {
         for rel in &self.removed {
-            graph.files.remove(rel);
+            graph.remove_file(rel);
         }
         for (rel, mtime_ns, size) in self.touched {
-            if let Some(entry) = graph.files.get_mut(&rel) {
-                entry.mtime_ns = mtime_ns;
-                entry.size = size;
-            }
+            graph.set_fingerprint(&rel, mtime_ns, size);
         }
         for (rel, entry) in self.upserts {
-            graph.files.insert(rel, entry);
+            graph.insert_file(rel, entry);
         }
         graph.go_modules = self.go_modules;
     }
@@ -372,8 +369,7 @@ pub fn compute_changes(graph: &StructuralGraph, root: &Path, force: bool) -> Cha
         .filter(|f| {
             force
                 || graph
-                    .files
-                    .get(&f.rel)
+                    .file(&f.rel)
                     .is_none_or(|e| e.mtime_ns != f.mtime_ns || e.size != f.size)
         })
         .collect();
@@ -382,7 +378,7 @@ pub fn compute_changes(graph: &StructuralGraph, root: &Path, force: bool) -> Cha
     let outcomes: Vec<Outcome> = SCAN_POOL.install(|| {
         candidates
             .par_iter()
-            .map(|f| process(f, graph.files.get(&f.rel), force, racy_after))
+            .map(|f| process(f, graph.file(&f.rel), force, racy_after))
             .collect()
     });
 
@@ -398,7 +394,7 @@ pub fn compute_changes(graph: &StructuralGraph, root: &Path, force: bool) -> Cha
             }
             Outcome::Unreadable => changes.stats.errors += 1,
             Outcome::Rejected(rel) => {
-                if graph.files.contains_key(&rel) {
+                if graph.contains_file(&rel) {
                     changes.removed.push(rel);
                 }
             }
@@ -417,16 +413,15 @@ pub fn compute_changes(graph: &StructuralGraph, root: &Path, force: bool) -> Cha
     removed.extend(
         walk.oversized
             .iter()
-            .filter(|r| graph.files.contains_key(*r))
+            .filter(|r| graph.contains_file(r))
             .cloned(),
     );
     if walk.complete {
         removed.extend(
             graph
-                .files
-                .keys()
-                .filter(|rel| !seen.contains(rel.as_str()) && !unreadable(rel))
-                .cloned(),
+                .file_paths()
+                .filter(|rel| !seen.contains(*rel) && !unreadable(rel))
+                .map(str::to_string),
         );
     }
     changes.removed = removed.into_iter().collect();
@@ -594,7 +589,8 @@ mod tests {
         let root = tmp_tree(&[("a.rs", "pub fn a() {}")]);
         let (mut graph, _) = scan_repo(root.path());
         assert_eq!(
-            graph.files["a.rs"].mtime_ns, 0,
+            graph.file("a.rs").expect("a.rs is indexed").mtime_ns,
+            0,
             "racily-clean mtime is not trusted"
         );
         // Same size, same (coarse) mtime: only a re-hash notices the edit.
@@ -664,6 +660,6 @@ mod tests {
     fn binary_files_are_not_indexed() {
         let root = tmp_tree(&[("blob.js", "x\0y")]);
         let (graph, _) = scan_repo(root.path());
-        assert!(graph.files.is_empty());
+        assert_eq!(graph.file_count(), 0);
     }
 }

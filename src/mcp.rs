@@ -243,7 +243,7 @@ impl Server {
             if let Err(e) = lock(&self.store).clear_index() {
                 eprintln!("trace: could not clear the index cache: {e}");
             }
-            write(&self.graph).files.clear();
+            write(&self.graph).clear();
             state.cache_loaded = true;
         }
         if !state.cache_loaded {
@@ -251,7 +251,7 @@ impl Server {
                 eprintln!("trace: ignoring unreadable index cache: {e}");
                 Vec::new()
             });
-            write(&self.graph).files = cached.into_iter().collect();
+            write(&self.graph).replace_files(cached);
             state.cache_loaded = true;
         }
         let rebuild = matches!(mode, Refresh::Full | Refresh::Reset);
@@ -259,7 +259,7 @@ impl Server {
             let graph = read(&self.graph);
             (
                 scan::compute_changes(&graph, &self.root, rebuild),
-                graph.files.len(),
+                graph.file_count(),
             )
         };
         if !changes.is_empty() {
@@ -1206,15 +1206,7 @@ fn tool_find_importers(s: &Server, _: &Session, a: &Args) -> ToolResult {
     let target = resolve_in_root(&s.root, raw)
         .ok()
         .map(|r| r.rel)
-        .filter(|rel| {
-            !rel.is_empty()
-                && (graph.files.contains_key(rel)
-                    || graph
-                        .files
-                        .range(format!("{rel}/")..)
-                        .next()
-                        .is_some_and(|(k, _)| k.starts_with(&format!("{rel}/"))))
-        })
+        .filter(|rel| !rel.is_empty() && (graph.contains_file(rel) || graph.has_files_under(rel)))
         .unwrap_or_else(|| raw.to_string());
     let mut hits = graph.find_importers(&target);
     hits.sort_by(|a, b| {
