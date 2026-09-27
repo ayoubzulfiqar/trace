@@ -106,13 +106,13 @@ trace status
 ```
 
 ```
-trace 2.6.9
+trace 2.7.0
   Project root:  /home/me/code/my-app
   Indexed files: 412 (cached in /home/me/code/my-app/.trace/trace.db)
   Rules:         none defined
   Decisions:     0 in /home/me/code/my-app/docs/decisions
   Sessions:      0
-  Daemon:        running (pid 21188) on /home/me/.trace/project-6f3a…/daemon-2.6.9.sock
+  Daemon:        running (pid 21188) on /home/me/.trace/project-6f3a…/daemon-2.7.0.sock
 ```
 
 Then ask your agent something that needs the index, such as *"use trace to find every caller of `createUser`"*. If it says it has no trace tools, see [Troubleshooting](troubleshooting.md#1-my-agent-does-not-see-trace).

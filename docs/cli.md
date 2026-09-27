@@ -128,13 +128,13 @@ One screen telling you what trace thinks about this project.
 
 ```console
 $ trace status
-trace 2.6.9
+trace 2.7.0
   Project root:  /home/me/code/demo
   Indexed files: 3 (cached in /home/me/code/demo/.trace/trace.db)
   Rules:         1 from /home/me/code/demo/.architectural-rules.json
   Decisions:     2 in /home/me/code/demo/docs/decisions
   Sessions:      1
-  Daemon:        running (pid 21188) on /home/me/.trace/project-1f23266ae370/daemon-2.6.9.sock
+  Daemon:        running (pid 21188) on /home/me/.trace/project-1f23266ae370/daemon-2.7.0.sock
 ```
 
 `--json` adds the same information as an object, including `blocked` (why project tools are disabled, or `null`) and the daemon's socket path. Use it in scripts:

@@ -114,14 +114,14 @@ The install script takes its settings from the environment:
 
 | Variable | Default | Effect |
 |---|---|---|
-| `TRACE_VERSION` | latest | Install a specific release, e.g. `2.6.9` |
+| `TRACE_VERSION` | latest | Install a specific release, e.g. `2.7.0` |
 | `TRACE_INSTALL_DIR` | `/usr/local/bin`, else `~/.local/bin` | Where the binary goes |
 | `TRACE_PACKAGE=1` | unset | On Linux, install the native `.deb`/`.rpm`/`.pkg.tar.zst` instead of a portable binary |
 | `TRACE_NO_SETUP=1` | unset | Do not run `trace setup` afterwards |
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ayoubzulfiqar/trace/main/install.sh \
-  | TRACE_VERSION=2.6.9 TRACE_INSTALL_DIR=$HOME/bin TRACE_NO_SETUP=1 sh
+  | TRACE_VERSION=2.7.0 TRACE_INSTALL_DIR=$HOME/bin TRACE_NO_SETUP=1 sh
 ```
 
 Every download is checked against the release's SHA-256 checksum before it is installed.

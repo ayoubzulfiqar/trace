@@ -101,7 +101,7 @@ The script can also be run by hand from the source root on a machine (or contain
 1. Bump `version` in `Cargo.toml` and run `cargo build` so `Cargo.lock` follows.
 2. Set `pkgver` in `packaging/arch/PKGBUILD` (and reset `pkgrel=1`).
 3. Add a section to `CHANGELOG.md` and update the version examples in `README.md` and `docs/` (`rg -n '2\.6\.' README.md docs/`).
-4. Commit, then tag and push: `git tag v2.6.9 && git push origin v2.6.9`.
+4. Commit, then tag and push: `git tag v2.7.0 && git push origin v2.7.0`.
 
 The release workflow then:
 

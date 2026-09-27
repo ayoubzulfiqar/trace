@@ -4,15 +4,97 @@ All notable changes to trace are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
-### Fixed
+## [2.7.0] — 2026-09-27
 
-- **Release packaging:** the Arch job failed because `updpkgsums` ships in `pacman-contrib`, not `base-devel`; the CI build now pins the local tarball with `SKIP` instead. The Fedora job built and installed its package correctly but its smoke test failed, because container images set `tsflags=nodocs` and skip the man page; the test now installs with `--setopt=tsflags=`.
-- **A corrupt `trace.db` is repaired instead of disabling persistence.** It is moved aside as `trace.db.corrupt-<timestamp>` and replaced, so the index cache and session history keep working (previously every run fell back to an in-memory store).
+Eleven more languages, query paths that no longer scan the whole graph, and the
+gaps those two exposed.
 
 ### Added
 
-- `trace scan --reset` discards the cached index and rebuilds it from scratch, keeping session history.
-- The index database is compacted after a rebuild, or after a project loses a large share of its files, so freed space is returned to the filesystem.
+- **Eleven languages, at parity with the existing six:** C, C++, C#, Ruby, PHP,
+  Kotlin, Swift, Scala, Dart, Elixir and Lua. Each extracts symbols (with
+  kinds, containers, line spans, visibility and body-free signatures), imports
+  with the local names they bind, and call edges with their receiver — eighteen
+  in total.
+  - Visibility follows each language rather than a shared guess: `static` is
+    internal linkage in C, a C++ member takes the access specifier in effect
+    (defaulting to public in a struct and private in a class), C# defaults to
+    internal and private, a bare `private` in Ruby switches the default for the
+    methods after it, PHP members default to public, Kotlin and Scala default to
+    public, Swift needs `public` or `open`, a leading underscore is privacy in
+    Dart, `defp` is private in Elixir, and `local` is file-local in Lua.
+  - Structures that do not exist elsewhere are handled directly: out-of-line
+    `T::m` definitions and `enum class` scoping in C++, file-scoped namespaces
+    in C#, `attr_accessor` in Ruby, group `use` declarations in PHP,
+    constructor `val` properties and companion objects in Kotlin, extensions in
+    Swift and Dart, and Elixir's uniform "everything is a call" shape.
+  - **Routes** where a framework dominates: ASP.NET attribute routing and
+    minimal APIs, Rails (with `resources` expanded and `namespace`/`scope`
+    prefixes) and Sinatra, Laravel and Symfony attributes, Spring on Kotlin,
+    Phoenix with nested `scope`, and Vapor.
+  - **Import resolution** per language: namespaces for C#, Kotlin and Scala,
+    includes for C and C++, PSR-4 for PHP, `require_relative` and load paths
+    for Ruby, `package:` URIs for Dart, CamelCase-to-snake_case module paths
+    for Elixir (including umbrella layouts), and dotted requires for Lua.
+  - `.h` is parsed with the C++ grammar, which accepts C, so a C++ header no
+    longer fails on `class`. Files can also be claimed by name rather than
+    extension, so `Rakefile`, `Gemfile` and `Vagrantfile` are Ruby.
+- `tests/perf.rs`, a benchmark over a synthetic 5,000-file, 200,000-symbol,
+  1,000,000-edge graph. Ignored by default: `cargo test --release --test perf --
+  --ignored --nocapture`.
+
+### Changed
+
+- **Graph queries use name lookup tables instead of scanning everything.**
+  `find_callers` walked every call edge in the repository and `definitions`
+  walked every symbol, so the cost of asking "who calls this?" grew with the
+  parts of the repository that had nothing to do with the answer. Each table is
+  built by the first query that needs it and dropped by any change to the file
+  set; `files` is private so a stale table is impossible rather than unlikely.
+  On the benchmark graph: `find_callees` 135ms → 3.7µs, `find_callers` 9.7ms →
+  73µs (a miss, 6.5ms → 52ns), `definitions` 4.5ms → 1.6µs.
+- **Symbol search no longer allocates per candidate.** It cloned each name and
+  lowercased every haystack; scoring now folds case through iterators with an
+  ASCII fast path, and a 64-bit character-set filter rejects most candidates
+  without reading them at all. `find_symbols` 29ms → 7ms exact, 48ms → 2.2ms
+  qualified. A test compares the filter against an unfiltered scan, since a
+  filter like that can only fail by dropping a real match.
+- The language registry is one table with a row per language, rather than four
+  parallel matches to keep in agreement.
+
+### Fixed
+
+- **Module-level bindings are symbols in every language.** TypeScript and
+  JavaScript recorded only exported ones, so `const router = express.Router()`
+  was invisible to `find_symbol`; Python recorded only UPPER_SNAKE names, so
+  `debug = False` was invisible and class attributes were missing entirely. Go
+  and Rust already did this, and a test now compares all four so they cannot
+  drift apart again.
+- **Generated output of the new ecosystems is skipped**: a C# project's `obj/`
+  and `bin/` (the latter only next to a project or solution file, since `bin`
+  holds real tools elsewhere), Elixir's `_build` and `deps`, CocoaPods' `Pods`
+  and Xcode's `DerivedData`. `mix.exs`, `pubspec.yaml`, `build.sbt`,
+  `Package.swift` and `CMakeLists.txt` now count as build manifests.
+- **Release packaging:** the Arch job failed because `updpkgsums` ships in
+  `pacman-contrib`, not `base-devel`; the CI build now pins the local tarball
+  with `SKIP` instead. Both the Fedora and Arch smoke tests then failed on
+  their post-install file checks, because container images refuse to extract
+  man pages and docs (`tsflags=nodocs`, `NoExtract`) — the test now verifies the
+  package payload read back out of the package instead of the installed
+  filesystem.
+- **A corrupt `trace.db` is repaired instead of disabling persistence.** It is
+  moved aside as `trace.db.corrupt-<timestamp>` and replaced, so the index
+  cache and session history keep working (previously every run fell back to an
+  in-memory store).
+- `trace scan --reset` discards the cached index and rebuilds it from scratch,
+  keeping session history. The index database is compacted after a rebuild, or
+  after a project loses a large share of its files, so freed space is returned
+  to the filesystem.
+
+### Removed
+
+- The hidden `trace test` command, which only printed a note telling you to run
+  `cargo test`.
 
 ## [2.6.9] — 2026-09-22
 
