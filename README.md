@@ -1,317 +1,174 @@
 # trace
 
-An architectural memory engine for AI coding agents, served over the [Model Context Protocol](https://modelcontextprotocol.io).
+**Your codebase, as facts an AI agent can look up.**
 
-`trace` gives agents structured, always-fresh knowledge of a codebase — symbols, call graph, imports and HTTP routes — plus the project's architectural rules, its decision records, and a memory of what earlier agent sessions did. Agents query facts instead of re-reading files, check plans against guardrails before editing, and recover context after a reset.
+An AI agent working in your repository has to guess. It reads file after file to
+find out what exists, it does not know your conventions, and it forgets
+everything between sessions. trace fixes all three: it keeps an always-current
+map of your code, the rules it must follow, and a record of what happened last
+time — and serves them to any agent over the [Model Context
+Protocol](https://modelcontextprotocol.io).
 
-Everything is deterministic and offline: no API keys, no network, no LLM inside.
+It runs entirely on your machine. No API keys, no network, no model inside.
 
-**Documentation:** [Docs index](docs/README.md) · [Getting started](docs/USAGE.md) · [Tools](docs/tools.md) · [CLI](docs/cli.md) · [Rules](docs/rules.md) · [Changelog](CHANGELOG.md) · `man trace`
+**Documentation:** [Start here](docs/USAGE.md) · [All docs](docs/README.md) · [Tools](docs/tools.md) · [Commands](docs/cli.md) · [Rules](docs/rules.md) · [Changelog](CHANGELOG.md) · `man trace`
 
 ## Quick start
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ayoubzulfiqar/trace/main/install.sh | sh   # installs + runs `trace setup`
-cd ~/code/my-app && trace status                                                         # what trace sees in a project
-```
-
-Restart your agent. It now has 16 trace tools; see [Telling agents to use trace](docs/agents.md#6-telling-agents-to-use-trace).
-
-## Features
-
-### Structural index
-
-- **One tree-sitter pass per file** extracts symbols, imports, call edges and HTTP routes. Error-tolerant parsing means files with syntax errors still yield partial facts.
-- **18 languages:** Rust, Python, TypeScript/TSX, JavaScript/JSX (`.mjs`, `.cjs`, `.mts`, `.cts`), Go, Java, C, C++, C#, Ruby (including `Rakefile`/`Gemfile`), PHP, Kotlin, Swift, Scala, Dart, Elixir and Lua. `.h` is parsed as C++, which accepts C.
-- **Symbols** carry kind (module, class, struct, enum, interface, trait, function, method, constant, variable, type alias, macro), container (`User::new`, `Service.run`), line span, visibility and a body-free signature.
-- **Call graph** with receiver awareness: `find_callers("Store::open")` keeps calls through `Store`, through `self` inside `Store`, and through values of unknown type, and drops calls through other types. `find_callees` resolves each callee to its likely definition.
-- **Import resolution** to repository files: Rust `crate::`/`self::`/`super::` paths, relative and `@/` ECMAScript imports (including `.js` → `.ts` ESM mapping and `index` files), Python relative/absolute modules, Go packages via `go.mod`, Java/Kotlin/Scala/C# namespaces, C and C++ includes, PHP PSR-4 namespaces, Ruby `require_relative` and load paths, Dart `package:` URIs, Elixir CamelCase-to-snake_case module paths, and Lua dotted requires. This powers reverse-dependency queries (`find_importers`).
-- **HTTP routes:** Axum, Actix, Rocket, Express/Fastify/Hono, NestJS (with controller prefixes), Next.js app router and pages API, FastAPI, Flask, Django `urls.py`, `net/http` (including Go 1.22 `"GET /path"` patterns), Gin/Echo/Chi, Spring MVC on Java and Kotlin (with class-level `@RequestMapping`), JAX-RS, ASP.NET attribute routing and minimal APIs, Rails (with `resources` expanded and `namespace`/`scope` prefixes), Sinatra, Laravel, Symfony attributes, Phoenix (with nested `scope`) and Vapor.
-- **Incremental and persistent:**
-  - The walk runs in parallel and honours `.gitignore`, `.ignore` and `.traceignore`.
-  - A file whose `(mtime, size)` is unchanged is never read. A touched-but-identical file is hashed but not re-parsed. Changed files are parsed in parallel.
-  - The index is cached in SQLite, so a restarted server re-parses only what changed while it was down.
-  - The server refreshes before queries, so there is no stale index and no manual rescans.
-  - The cache is per project (`<root>/.trace/trace.db`), one row per file: re-indexing replaces entries instead of stacking them, deleted files drop out, and the file is compacted when a project shrinks.
-  - It rebuilds itself when it cannot be trusted — a new extractor version, an unreadable entry, or a corrupt database (moved aside, then recreated). `trace scan --reset` forces a clean rebuild.
-- **Scale:** on a 23,000-file / 800 MB corpus (1.3M symbols, 1.8M call edges), a cold index takes ~17 s on 12 cores (parse plus persist), a warm restart about 1 s, and an incremental refresh ~60 ms.
-
-### Architectural guardrails
-
-- Rules in `.architectural-rules.json`, `.architectural-rules.yaml`/`.yml`, or a `[[rules]]` array in `trace.toml`.
-- `forbidden_imports`, `required_imports` and `forbidden_symbols` (definitions, imports *and* calls), plus `frozen` paths that must not be modified at all.
-- Matching respects segment boundaries: `crate::db` matches `crate::db::pool` but not `crate::dbx`, and `User` does not match `UserService`. Globs are also supported.
-- Matching sees through aliases and relative paths: `import * as cp from 'child_process'; cp.exec()` counts as `child_process.exec`, `use std::process; process::exit()` as `std::process::exit`, `super::super::db` as `crate::db`, and `from ..db import x` as `app.db.x`.
-- Severities `deny`/`error`, `warn`/`warning` and `info`.
-- **Fails closed:** a malformed rules file blocks every plan with a clear `config_error`. Unknown fields such as a typo'd `forbiden_imports` are errors, not silently ignored.
-- `eval_plan` checks paths (current content) or `{path, content}` (proposed content). The same engine powers `trace check` for CI and git hooks.
-
-### Decision records (ADRs)
-
-- Markdown ADRs with YAML front matter (`id`, `title`, `status`, `date`, `tags`, `supersedes`, `superseded_by`).
-- Reads existing **adr-tools** and **MADR** records from any conventional directory: `docs/decisions`, `docs/adr`, `doc/adr`, `docs/architecture/decisions`, …
-- Relevance-ranked search over title, tags, decision, context and consequences, with ADR-number lookup and status filters.
-- Superseding a decision marks the old record `Superseded` and links both directions. Number allocation is race-free across processes.
-
-### Execution memory
-
-- Agents log sessions (summary plus touched files with reasons) via `record_session`.
-- `get_recent_history` restores context at the start of a session, and `get_file_history` explains why a file was changed before.
-- SQLite in WAL mode with a busy timeout, and a versioned schema with automatic migration.
-
-### MCP server
-
-- JSON-RPC 2.0 over stdio: requests, notifications and batches. Protocol versions `2025-11-25`, `2025-06-18`, `2025-03-26` and `2024-11-05` are negotiated.
-- 16 tools with full JSON Schemas, annotations (`readOnlyHint`, …), `structuredContent` on modern clients, and `isError` results the model can act on.
-- **Shared daemon:** `trace serve` connects every agent to one per-project daemon (one index, one store) over a Unix socket.
-  - The daemon is spawned on demand, runs single-instance behind a lock file, and exits after 30 idle minutes.
-  - If the daemon dies mid-session, the shim fails in-flight requests, respawns and reconnects the daemon, replays the MCP handshake, and continues.
-  - If no daemon can run, the shim serves inline. Windows always serves inline.
-- **Safety:**
-  - Every path argument is confined to the project root, including through symlinks.
-  - Launching from `/` or `$HOME` is refused rather than indexing the disk.
-  - Handler panics are isolated.
-  - Daemon sockets live in per-user 0700 directories (ownership-checked), never at a shared predictable path.
-  - The shim delivers exactly one response per request, even when a daemon dies mid-request.
-
-## Installation
-
-### One-line installer
-
-```bash
 curl -fsSL https://raw.githubusercontent.com/ayoubzulfiqar/trace/main/install.sh | sh
+cd ~/code/my-app && trace status
 ```
 
-The installer is POSIX `sh` and:
+The installer sets up your agents for you. Restart the agent and it has 16 new
+tools. That's it — there is nothing to configure and no index to build by hand.
 
-- detects OS and architecture;
-- downloads the release binary and verifies its SHA-256 checksum;
-- installs to `/usr/local/bin`, or `~/.local/bin` when that is not writable;
-- runs `trace setup` to register trace with your agents.
+## What it gives an agent
 
-Environment variables:
+**1. Answers instead of guesses.** The agent asks a question and gets a fact:
 
-| Variable | Effect |
-|---|---|
-| `TRACE_VERSION=2.7.0` | Pin a version |
-| `TRACE_INSTALL_DIR=…` | Install directory |
-| `TRACE_PACKAGE=1` | On Linux, install the native package through apt/dnf/pacman |
-| `TRACE_NO_SETUP=1` | Skip registration |
-
-Re-running the installer upgrades in place. `trace setup` only refreshes the binary path in existing agent entries and keeps your customisations (a pinned root, `env`, timeouts, `enabled: false`).
-
-### Linux packages
-
-Every release includes native packages, each built inside its distribution. They ship the man page and bash/zsh/fish completions.
-
-| Distribution | Package | Install |
+| It wants to know | It asks | It gets |
 |---|---|---|
-| Debian / Ubuntu (amd64, arm64) | `trace_2.7.0-1_amd64.deb` | `sudo apt install ./trace_2.7.0-1_amd64.deb` |
-| Fedora (x86_64, aarch64) | `trace-2.7.0-1.x86_64.rpm` | `sudo dnf install ./trace-2.7.0-1.x86_64.rpm` |
-| Arch Linux (x86_64) | `trace-2.7.0-1-x86_64.pkg.tar.zst` | `sudo pacman -U trace-2.7.0-1-x86_64.pkg.tar.zst` |
+| What's in this file? | `get_symbol_outline` | Every definition, with line numbers and signatures |
+| Where is `createUser`? | `find_symbol` | File and line, ranked, even from a half-remembered name |
+| What breaks if I change this? | `find_callers` | Every call site, with how sure it is |
+| Who uses this file? | `find_importers` | Every importer |
+| What endpoints exist? | `list_routes` | Method, path, handler, location |
 
-Arch users can also build from [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD).
+A 2,000-line file costs a few hundred tokens this way instead of tens of
+thousands.
 
-The portable `trace-v2.7.0-<os>-<arch>` archives (Linux, macOS, Windows) contain just the binary. The Linux archives are built on Ubuntu 22.04 (glibc).
-
-### From source
-
-```bash
-git clone https://github.com/ayoubzulfiqar/trace.git
-cd trace
-cargo install --path . --locked   # Rust 1.90+ and a C compiler
-trace completions zsh > ~/.zfunc/_trace   # bash, zsh, fish, elvish, powershell
-```
-
-### Register with AI agents
-
-```bash
-trace setup              # detect agents and add the trace server to each
-trace setup --dry-run    # show what would change
-trace setup --remove     # remove the entry again
-trace list-agents        # read-only status
-```
-
-| Agent | Config | Entry |
-|---|---|---|
-| Claude Code | `~/.claude.json` | `mcpServers.trace` (`type: stdio`) |
-| Claude Desktop | `<config dir>/Claude/claude_desktop_config.json` | `mcpServers.trace` |
-| Cursor | `~/.cursor/mcp.json` | `mcpServers.trace` |
-| Windsurf | `~/.codeium/windsurf/mcp_config.json` | `mcpServers.trace` |
-| Gemini CLI | `~/.gemini/settings.json` | `mcpServers.trace` |
-| VS Code | `<config dir>/Code/User/mcp.json` | `servers.trace` (`type: stdio`) |
-| OpenCode | `~/.config/opencode/opencode.json` | `mcp.trace` (`type: local`) |
-| Codex CLI | `~/.codex/config.toml` | `[mcp_servers.trace]` |
-| Hermes Agent | `~/.hermes/config.yaml` | `mcp_servers.trace` |
-
-Edits are idempotent and atomic. The previous file is kept as `<file>.trace-backup`, symlinked dotfiles stay symlinks, and formatting is preserved where the format allows (TOML via `toml_edit`, YAML comments kept, JSON key order kept). JSON files with comments are reported with a snippet to paste manually.
-
-The registered command is `trace serve`: the project root is discovered from the agent's working directory. Clients that start servers without one (Claude Desktop, Windsurf) need a pinned root: `trace setup --root /path/to/project`.
-
-Manual registration looks like:
+**2. Guardrails it can't talk its way around.** You write the rule once:
 
 ```json
-{ "mcpServers": { "trace": { "command": "/usr/local/bin/trace", "args": ["serve", "/path/to/project"] } } }
+{ "rules": [{
+  "id": "controllers-use-services",
+  "target_path": "src/controllers/**",
+  "forbidden_imports": ["src/db"],
+  "message": "Controllers must go through the service layer.",
+  "severity": "deny"
+}]}
 ```
 
-## MCP tools
+The agent calls `eval_plan` before it writes, and is told no — with the reason,
+so it finds a legal way instead. The same check runs in CI as `trace check`.
+See [Architectural rules](docs/rules.md).
 
-| Tool | Purpose | Key arguments |
+**3. A memory.** `record_decision` writes an ADR into your repository so "why is
+it like this?" has an answer next month. `record_session` logs what was done and
+what is unfinished, so the next session starts informed instead of starting
+over. See [Decisions](docs/decisions.md) and [Session memory](docs/memory.md).
+
+## Speed
+
+Asking "who calls this?" used to mean walking every call edge in the repository
+— so the answer got slower as parts of the codebase that had nothing to do with
+it grew. 2.7.0 looks names up instead. Measured on a synthetic graph of 5,000
+files, 200,000 symbols and 1,000,000 call edges
+(`cargo test --release --test perf -- --ignored`):
+
+| Question the agent asks | 2.6.9 | 2.7.0 | Faster by |
+|---|---|---|---|
+| What does this call? (`find_callees`) | 135 ms | 3.7 µs | 36,000× |
+| Who calls this? (`find_callers`) | 9.7 ms | 73 µs | 130× |
+| …when nothing matches | 6.5 ms | 52 ns | 125,000× |
+| Where is this defined? (`definitions`) | 4.5 ms | 1.6 µs | 2,800× |
+| Find `Type::method` | 47.8 ms | 2.2 ms | 21× |
+| Find by fuzzy name | 34.7 ms | 5.4 ms | 6× |
+| Find by part of a name | 27.5 ms | 4.4 ms | 6× |
+| Find by exact name | 28.8 ms | 7.0 ms | 4× |
+
+Ranked name search still looks at every symbol, because it reports an exact
+match count — so the work per symbol got cheap instead: no allocation per
+candidate, and a 64-bit character-set filter that rejects most of them without
+reading them.
+
+Indexing keeps up on its own. On a 23,000-file, 800 MB repository (1.3M symbols,
+1.8M call edges) with 12 cores:
+
+| | Time | Why |
 |---|---|---|
-| `get_symbol_outline` | Symbols of one file with kind, parent, span, visibility, signature | `path`, `kinds?` |
-| `find_symbol` | Ranked definition search (exact / prefix / substring / fuzzy / qualified) | `query`, `kind?`, `exported_only?`, `path_prefix?`, `limit?` |
-| `find_callers` | Call sites of a function/method, with confidence | `symbol` (e.g. `Store::open`), `limit?` |
-| `find_callees` | What a function calls, with likely definitions | `symbol`, `file?`, `limit?` |
-| `get_imports` | Imports of a file, resolved to repository files | `path` |
-| `find_importers` | Reverse dependencies of a file, directory or module | `target`, `limit?` |
-| `list_routes` | HTTP routes with handler and location | `method?`, `path_contains?`, `file_prefix?` |
-| `eval_plan` | Check planned edits against the architectural rules | `files_to_touch: [path \| {path, content}]` |
-| `list_rules` | Rules, optionally those applying to a path | `path?` |
-| `search_decisions` | Ranked ADR search | `query?`, `status?`, `limit?`, `include_body?` |
-| `record_decision` | Write a new ADR (optionally superseding one) | `title`, `decision`, `context?`, `consequences?`, `status?`, `tags?`, `supersedes?` |
-| `record_session` | Log a session summary and touched files | `summary`, `touched_files?`, `agent_name?`, `session_id?` |
-| `get_recent_history` | Recent sessions with touched files and ages | `limit?`, `agent_name?`, `include_files?` |
-| `get_file_history` | Sessions that touched a file and why | `path`, `limit?` |
-| `scan_incremental` | Refresh the index now; return statistics | — |
-| `scan_repo` | Rebuild the index from scratch | — |
+| First index | ~17 s | Every file parsed once, in parallel |
+| Restart | ~1 s | Read back from SQLite; only what changed while it was down is re-parsed |
+| Keeping current | ~60 ms | Unchanged files are never opened; a touched file is hashed, not re-parsed |
 
-Paths are relative to the project root; absolute paths inside the project are accepted too. The server's `instructions` suggest a workflow:
+You never trigger this. trace refreshes itself before answering, so the index is
+never stale and there are no manual rescans.
 
-1. Call `get_recent_history` at the start of a session.
-2. Navigate with the index tools.
-3. Run `eval_plan` and `search_decisions` before editing.
-4. Call `record_decision` for significant choices.
-5. Call `record_session` at the end.
+## Languages
 
-## CLI
+Eighteen, every one with symbols, imports and call edges:
 
-| Command | Description |
+**Rust · Python · TypeScript · TSX · JavaScript · Go · Java · C · C++ · C# ·
+Ruby · PHP · Kotlin · Swift · Scala · Dart · Elixir · Lua**
+
+HTTP routes are read from the frameworks that dominate each one — Axum, Express,
+NestJS, Next.js, FastAPI, Flask, Django, Gin, Spring, ASP.NET, Rails, Laravel,
+Symfony, Phoenix, Vapor and more. Full table: [How it works](docs/concepts.md#5-supported-languages).
+
+## The 16 tools
+
+| Group | Tools |
 |---|---|
-| `trace serve [root] [--inline]` | MCP over stdio through the shared daemon (`--inline`: in-process) |
-| `trace daemon [root] [--idle-timeout SECS]` | Run the per-project daemon (Unix) |
-| `trace scan [root] [--full] [--reset] [--json]` | Index incrementally; `--full` re-parses everything, `--reset` rebuilds the cache from scratch |
-| `trace check [files…] [--root R] [--strict] [--json]` | Enforce rules; exit 1 on blocking violations (`--strict`: warnings too) |
-| `trace status [root] [--json]` | Root, index, rules, decisions, sessions and daemon state |
-| `trace setup [--dry-run] [--remove] [--root R]` | Register with agents |
-| `trace list-agents` | Show detected agents |
-| `trace service install\|uninstall\|status [root]` | Per-project systemd user unit / launchd agent running the daemon |
-| `trace completions <shell>` | Shell completion script (bash, zsh, fish, elvish, powershell) |
-| `trace man` | Print the man page |
+| Find code | `get_symbol_outline` `find_symbol` `find_callers` `find_callees` `get_imports` `find_importers` `list_routes` |
+| Check rules | `eval_plan` `list_rules` |
+| Decisions | `search_decisions` `record_decision` |
+| Memory | `record_session` `get_recent_history` `get_file_history` |
+| Index | `scan_incremental` `scan_repo` |
 
-`trace check` exits 0 when the plan is allowed, 1 on blocking violations, and 2 on usage or runtime errors. The [CLI reference](docs/cli.md) has every option, with examples.
+Arguments, real responses and when to use each: [Tool reference](docs/tools.md).
 
-Without `root`, trace uses `$TRACE_ROOT`, else walks up from the current directory. The first match wins in this order: a directory with `trace.toml` or `.architectural-rules.json`, then a VCS root (`.git`, `.hg`, `.jj`, `.svn`), then the nearest manifest (`Cargo.toml`, `package.json`, `go.mod`, `pyproject.toml`, …). Monorepos are therefore indexed as one project.
+## Install
 
-## Configuration
+**The one-liner above** works on Linux, macOS and Windows through Git Bash. It
+picks the right build, checks its SHA-256, installs it, and registers trace with
+the agents it finds. Re-run it to upgrade. Options such as `TRACE_VERSION`,
+`TRACE_INSTALL_DIR` and `TRACE_NO_SETUP`:
+[Configuration](docs/configuration.md#5-installer-options).
 
-### Architectural rules
+**Linux packages** — these also install the man page and shell completions:
 
-```json
-{
-  "rules": [
-    {
-      "id": "no-direct-db-in-controllers",
-      "target_path": "src/controllers/**",
-      "forbidden_imports": ["crate::db"],
-      "message": "Controllers must go through services.",
-      "severity": "deny"
-    },
-    {
-      "id": "http-through-service-layer",
-      "target_path": ["src/**", "lib/**"],
-      "exclude_paths": "src/service/http/**",
-      "forbidden_symbols": ["reqwest::Client"],
-      "required_imports": ["crate::service::http"],
-      "severity": "warn"
-    },
-    { "id": "applied-migrations", "target_path": "migrations", "frozen": true }
-  ]
-}
-```
-
-| Field | Meaning |
+| Distribution | Install |
 |---|---|
-| `id` | Unique rule id (required) |
-| `target_path` | Glob or list of globs (`*` stays within one directory, `**` spans directories). A plain directory covers its subtree. |
-| `exclude_paths` | Globs exempted from the rule |
-| `forbidden_imports` | Import patterns that must not appear (literal = module and its sub-paths; `*` = wildcard) |
-| `required_imports` | Import patterns every matching file must contain (each pattern is required) |
-| `forbidden_symbols` | Names that must not be defined, imported or called (qualified names cover members) |
-| `frozen` | Any change to a matching file is a violation |
-| `severity` | `deny` (default) \| `warn` \| `info` |
-| `message` | Shown with every violation |
+| Debian / Ubuntu | `sudo apt install ./trace_2.7.0-1_amd64.deb` |
+| Fedora | `sudo dnf install ./trace-2.7.0-1.x86_64.rpm` |
+| Arch | `sudo pacman -U trace-2.7.0-1-x86_64.pkg.tar.zst` |
 
-The same schema works in YAML, or as `[[rules]]` tables in `trace.toml`. See the [rules guide and cookbook](docs/rules.md) and [`docs/examples/architectural-rules.json`](docs/examples/architectural-rules.json).
+Download them from the [releases page](https://github.com/ayoubzulfiqar/trace/releases), or let the installer do it with `TRACE_PACKAGE=1`. Both amd64 and arm64 are built for Debian and Fedora.
 
-### Ignoring files
+**From source** (Rust 1.90+ and a C compiler):
 
-trace skips everything in `.gitignore`/`.ignore`, hidden directories, common build and dependency directories (`target`, `node_modules`, `dist`, `.venv`, …), files over 2 MB, and binary files. Add project-specific exclusions to `.traceignore` (gitignore syntax).
+```bash
+git clone https://github.com/ayoubzulfiqar/trace.git && cd trace
+cargo install --path . --locked
+```
 
-### Environment variables
+## Connecting agents
 
-| Variable | Effect |
+```bash
+trace setup        # find installed agents and register trace with each
+trace list-agents  # show what was detected, change nothing
+```
+
+Claude Code, Claude Desktop, Cursor, Windsurf, Gemini CLI, VS Code, OpenCode,
+Codex CLI and Hermes are detected automatically. Your config is backed up first,
+comments and key order survive, and your own customisations are kept.
+
+Desktop agents that start without a working directory need the project named:
+`trace setup --root ~/code/my-app`. Per-agent details and manual setup:
+[Connecting agents](docs/agents.md).
+
+## Commands
+
+| Command | What it does |
 |---|---|
-| `TRACE_ROOT` | Default project root |
-| `TRACE_HOME` | Where daemon sockets, locks and logs live (default `~/.trace`) |
-| `TRACE_NO_DAEMON=1` | `trace serve` always serves inline |
-| `TRACE_REFRESH_MS` | Minimum interval between automatic index refreshes (default 1500) |
-| `TRACE_ALLOW_BROAD_ROOT=1` | Allow `/` or `$HOME` as a project root |
+| `trace status` | What trace sees in this project |
+| `trace scan` | Index now and print the numbers (agents do this for you) |
+| `trace check` | Enforce your rules — for CI and git hooks |
+| `trace setup` | Register with your agents |
+| `trace serve` | Speak MCP over stdio (agents run this, not you) |
 
-## Using trace in CI and git hooks
-
-```yaml
-# .github/workflows/architecture.yml
-- run: curl -fsSL https://raw.githubusercontent.com/ayoubzulfiqar/trace/main/install.sh | TRACE_NO_SETUP=1 sh
-- run: trace check --strict
-```
-
-```sh
-cp docs/examples/pre-commit .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit
-```
-
-More setups (changed files only, GitLab, the pre-commit framework): [Use cases and recipes](docs/workflows.md#5-enforce-rules-in-ci).
-
-## Architecture
-
-```
-docs/                        documentation (start at docs/README.md); docs/examples/ has rules, CI and hook files
-packaging/                   build-package.sh (deb/rpm/arch) and the Arch PKGBUILD
-install.sh                   POSIX installer
-src/
-├── main.rs                  CLI
-├── lib.rs                   module overview
-├── tree_sitter_detector.rs  language registry (extensions ↔ grammars)
-├── structural.rs            single-pass extraction, graph queries, import resolution, routes
-├── scan.rs                  parallel gitignore-aware walk, fingerprints, content hashing, deltas
-├── invariant.rs             rules loading/validation and plan evaluation
-├── adr.rs                   ADR parsing (front matter, adr-tools, MADR), ranked search, recording
-├── store.rs                 SQLite: index cache, sessions, touched files, events, migrations
-├── mcp.rs                   JSON-RPC/MCP protocol and the 16 tools
-├── daemon.rs                stdio server, per-project daemon, reconnecting shim
-├── root.rs                  root discovery and path confinement
-├── setup.rs                 agent discovery and config editing
-├── service.rs               systemd / launchd integration
-├── model.rs                 shared records (decisions, sessions, paths)
-└── humanize.rs              relative ages ("3 hours ago")
-```
-
-**State:**
-
-- Per project, in `<root>/.trace/`, which trace keeps out of git with its own `.gitignore`:
-  - `trace.db`: SQLite, holding the index cache, sessions, touched files and events.
-  - `adr.lock`: serializes ADR numbering.
-- Per user, in `~/.trace/project-<id>/`:
-  - `daemon-<version>.sock`: the socket. Versioned, so an upgraded shim never talks to an old daemon.
-  - `daemon-<version>.lock`: single-instance lock plus PID.
-  - `daemon.log`.
-- `~/.trace/discovery.json` lets other tools discover the binary.
-
-**Daemon:**
-
-- The daemon holds one `Server` (index plus store) shared by all connections. Every connection keeps its own protocol session.
-- Queries read the graph concurrently. Refreshes are serialized, and a query arriving during a refresh is answered from the previous consistent graph.
-- `trace service install` makes the daemon survive reboots. It is optional, because `trace serve` starts the daemon on demand.
-- If an on-demand daemon is already serving the project, the service daemon waits and takes over when it exits. After upgrading trace, re-run `trace service install` to restart the service on the new binary.
+Every command and flag, with exit codes: [CLI reference](docs/cli.md).
 
 ## Development
 
@@ -321,6 +178,7 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-Release binaries and the Debian/Fedora/Arch packages are built by the release workflow on every `v*` tag. See [CONTRIBUTING.md](CONTRIBUTING.md#release-process).
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). Licensed under [MIT](LICENSE).
+Releases and the Debian/Fedora/Arch packages are built by CI on every `v*` tag.
+How the code is laid out and how to add a language, tool or rule type:
+[CONTRIBUTING.md](CONTRIBUTING.md). Security notes: [SECURITY.md](SECURITY.md).
+Licensed under [MIT](LICENSE).
