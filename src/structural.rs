@@ -2826,12 +2826,28 @@ type NameMap<V> = HashMap<Box<str>, V, std::hash::BuildHasherDefault<NameHasher>
 #[derive(Debug, Clone, Default)]
 struct QueryIndex {
     paths: OnceLock<Vec<Box<str>>>,
+    /// One character set per symbol, flat in file order.
+    masks: OnceLock<Vec<u64>>,
     /// Symbol name (as written) → definitions.
     symbols: OnceLock<NameMap<Vec<Loc>>>,
     /// Call edge callee → call sites.
     by_callee: OnceLock<NameMap<Vec<Loc>>>,
     /// Last segment of a call edge's caller → calls made from it.
     by_caller: OnceLock<NameMap<Vec<Loc>>>,
+}
+
+/// A 64-bit set of the characters in a name.
+///
+/// Every scoring tier — exact, prefix, substring, subsequence — needs every
+/// character of the needle to appear in the name, so a missing bit is a
+/// definite miss. That makes this a sound filter for rejecting a candidate
+/// without reading it.
+fn char_mask(s: &str) -> u64 {
+    let mut mask = 0u64;
+    for c in s.chars().flat_map(char::to_lowercase) {
+        mask |= 1u64 << (c as u32 % 64);
+    }
+    mask
 }
 
 /// Group every key a file contributes by name, recording where it came from.
@@ -3024,6 +3040,33 @@ impl StructuralGraph {
             .map(Vec::as_slice)
     }
 
+    /// Character sets for every symbol, flat in file order.
+    fn symbol_masks(&self) -> &[u64] {
+        self.index.masks.get_or_init(|| {
+            let mut masks =
+                Vec::with_capacity(self.files.values().map(|f| f.facts.symbols.len()).sum());
+            let mut qualified = String::new();
+            for file in self.files.values() {
+                for sym in &file.facts.symbols {
+                    // Masked over the qualified name, so a qualified query is
+                    // filtered on the parent too — and a name without a parent
+                    // holds no `:` and is rejected outright.
+                    match &sym.parent {
+                        Some(parent) => {
+                            qualified.clear();
+                            push_normalized(&mut qualified, parent);
+                            qualified.push_str("::");
+                            push_normalized(&mut qualified, &sym.name);
+                            masks.push(char_mask(&qualified));
+                        }
+                        None => masks.push(char_mask(&sym.name)),
+                    }
+                }
+            }
+            masks
+        })
+    }
+
     fn paths(&self) -> &[Box<str>] {
         self.index
             .paths
@@ -3119,44 +3162,61 @@ impl StructuralGraph {
         let text = query.text.trim();
         let needle = normalize_qualified(text);
         let qualified = needle.contains("::");
+        let needle_mask = char_mask(&needle);
+        // A ranked search has to see every symbol to report an exact match
+        // count, so the work per candidate is what matters: the mask array is
+        // 8 bytes per symbol and rejects most of them without reading the
+        // symbol at all.
+        let masks = self.symbol_masks();
         // Reused across symbols so a qualified search allocates once, not once
         // per candidate.
         let mut hay = String::new();
         let mut hits: Vec<(&Symbol, u32)> = Vec::new();
-        for sym in self.symbols() {
-            if !query.kind.is_none_or(|k| sym.kind == k) {
-                continue;
-            }
-            if query.exported_only && !sym.exported {
-                continue;
-            }
-            if !query
-                .path_prefix
-                .is_none_or(|p| path_has_prefix(&sym.file, p))
-            {
-                continue;
-            }
-            if needle.is_empty() {
-                hits.push((sym, 1));
-                continue;
-            }
-            let score = if qualified {
-                // A needle containing `::` can only match a qualified name, and
-                // only members have one: a bare name holds no separator.
-                let Some(parent) = sym.parent.as_deref() else {
+        let mut offset = 0usize;
+        for file in self.files.values() {
+            let symbols = &file.facts.symbols;
+            let file_masks = masks.get(offset..offset + symbols.len());
+            offset += symbols.len();
+            for (i, sym) in symbols.iter().enumerate() {
+                if let Some(mask) = file_masks.and_then(|m| m.get(i)) {
+                    if needle_mask & !mask != 0 {
+                        continue;
+                    }
+                }
+                if !query.kind.is_none_or(|k| sym.kind == k) {
                     continue;
+                }
+                if query.exported_only && !sym.exported {
+                    continue;
+                }
+                if !query
+                    .path_prefix
+                    .is_none_or(|p| path_has_prefix(&sym.file, p))
+                {
+                    continue;
+                }
+                if needle.is_empty() {
+                    hits.push((sym, 1));
+                    continue;
+                }
+                let score = if qualified {
+                    // A needle containing `::` can only match a qualified name,
+                    // and only members have one: a bare name holds no separator.
+                    let Some(parent) = sym.parent.as_deref() else {
+                        continue;
+                    };
+                    hay.clear();
+                    push_normalized(&mut hay, parent);
+                    hay.push_str("::");
+                    push_normalized(&mut hay, &sym.name);
+                    match_score(&hay, &needle)
+                } else {
+                    match_score(&sym.name, &needle)
                 };
-                hay.clear();
-                push_normalized(&mut hay, parent);
-                hay.push_str("::");
-                push_normalized(&mut hay, &sym.name);
-                match_score(&hay, &needle)
-            } else {
-                match_score(&sym.name, &needle)
-            };
-            let Some(score) = score else { continue };
-            let bonus = u32::from(sym.exported) * 3 + u32::from(sym.parent.is_none());
-            hits.push((sym, score + bonus));
+                let Some(score) = score else { continue };
+                let bonus = u32::from(sym.exported) * 3 + u32::from(sym.parent.is_none());
+                hits.push((sym, score + bonus));
+            }
         }
         hits.sort_by(|a, b| {
             b.1.cmp(&a.1)
@@ -4743,6 +4803,94 @@ public class Svc {
         assert!(!graph.has_files_under("srcx"));
         // A file is not a directory containing itself.
         assert!(!graph.has_files_under("src/api_v2.rs"));
+    }
+
+    #[test]
+    fn symbol_prefilter_agrees_with_an_unfiltered_scan() {
+        let graph = graph_of(&[
+            (
+                "src/store.rs",
+                "pub struct Store;\nimpl Store { pub fn open(&self) {} fn close(&self) {} }\npub fn open() {}\nconst OPEN_LIMIT: usize = 1;\n",
+            ),
+            (
+                "src/reopen.rs",
+                "pub fn reopen_file() {}\npub fn get_symbol_outline() {}\n",
+            ),
+            (
+                "app/service.py",
+                "class Service:\n    def run(self):\n        pass\n\ndef ärger():\n    pass\n",
+            ),
+            ("app/main.go", "package main\nfunc Open() {}\nfunc helper() {}\n"),
+        ]);
+
+        // What the query would return with no prefilter at all.
+        let reference = |needle: &str| -> Vec<(String, u32)> {
+            let needle = normalize_qualified(needle.trim());
+            let qualified = needle.contains("::");
+            let mut hits: Vec<(&Symbol, u32)> = Vec::new();
+            for sym in graph.symbols() {
+                if needle.is_empty() {
+                    hits.push((sym, 1));
+                    continue;
+                }
+                let score = if qualified {
+                    match sym.parent.as_deref() {
+                        Some(parent) => {
+                            let mut hay = String::new();
+                            push_normalized(&mut hay, parent);
+                            hay.push_str("::");
+                            push_normalized(&mut hay, &sym.name);
+                            match_score(&hay, &needle)
+                        }
+                        None => None,
+                    }
+                } else {
+                    match_score(&sym.name, &needle)
+                };
+                if let Some(score) = score {
+                    let bonus = u32::from(sym.exported) * 3 + u32::from(sym.parent.is_none());
+                    hits.push((sym, score + bonus));
+                }
+            }
+            hits.sort_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then_with(|| a.0.name.len().cmp(&b.0.name.len()))
+                    .then_with(|| a.0.file.cmp(&b.0.file))
+                    .then_with(|| a.0.line.cmp(&b.0.line))
+            });
+            hits.iter()
+                .map(|(s, score)| (s.qualified_name(), *score))
+                .collect()
+        };
+
+        for needle in [
+            "open",
+            "Open",
+            "OPEN",
+            "opn",
+            "gso",
+            "Store::open",
+            "store.open",
+            "Service.run",
+            "Service::run",
+            "ärger",
+            "ÄRGER",
+            "reopen",
+            "_",
+            "zzz",
+            "",
+            "   ",
+        ] {
+            let got: Vec<(String, u32)> = graph
+                .find_symbols(&SymbolQuery {
+                    text: needle,
+                    ..Default::default()
+                })
+                .iter()
+                .map(|(s, score)| (s.qualified_name(), *score))
+                .collect();
+            assert_eq!(got, reference(needle), "query {needle:?}");
+        }
     }
 
     #[test]
