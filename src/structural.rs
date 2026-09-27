@@ -594,6 +594,12 @@ impl<'a> Extractor<'a> {
                         Lang::CSharp => self.visit_cs(node, &mut q),
                         Lang::Ruby => self.visit_ruby(node, &mut q),
                         Lang::Php => self.visit_php(node, &mut q),
+                        Lang::Kotlin => self.visit_kotlin(node, &mut q),
+                        Lang::Swift => self.visit_swift(node, &mut q),
+                        Lang::Scala => self.visit_scala(node, &mut q),
+                        Lang::Dart => self.visit_dart(node, &mut q),
+                        Lang::Elixir => self.visit_elixir(node, &mut q),
+                        Lang::Lua => self.visit_lua(node, &mut q),
                     }
                     stack.extend(scheduled.drain(..).rev());
                 }
@@ -2434,6 +2440,1068 @@ impl<'a> Extractor<'a> {
         true
     }
 
+    // ── Kotlin ─────────────────────────────────────────────────────────────
+
+    fn visit_kotlin<'t>(&mut self, node: Node<'t>, q: &mut Queue<'_, 't>) {
+        match node.kind() {
+            "import" => {
+                let path = compact_expr(self.text(node))
+                    .trim_start_matches("import")
+                    .trim()
+                    .to_string();
+                if path.is_empty() {
+                    return;
+                }
+                let bindings = if path.ends_with('*') {
+                    Vec::new()
+                } else {
+                    let local = path.rsplit('.').next().unwrap_or(&path).to_string();
+                    vec![(local, path.clone())]
+                };
+                self.push_import_bound(node, &path, Vec::new(), bindings);
+            }
+            "class_declaration" | "object_declaration" => {
+                let Some(name_node) = node.child_by_field_name("name") else {
+                    return;
+                };
+                let name = self.text(name_node);
+                let enum_body = node
+                    .named_children(&mut node.walk())
+                    .any(|c| c.kind() == "enum_class_body");
+                let (kind, container) = if has_child(node, "interface") {
+                    (SymbolKind::Interface, Container::Interface)
+                } else if enum_body {
+                    (SymbolKind::Enum, Container::Plain)
+                } else {
+                    (SymbolKind::Class, Container::Plain)
+                };
+                let exported = self.kotlin_is_public(node);
+                self.push_symbol(
+                    node,
+                    name_node,
+                    name,
+                    kind,
+                    exported,
+                    self.first_brace(node).or(Some(node.end_byte())),
+                );
+                self.push_scope(name, ScopeKind::Type, container, exported);
+                // `class Store(val db: Db)` declares properties in its header.
+                if let Some(constructor) = child_of_kind(node, "primary_constructor") {
+                    self.kotlin_constructor_properties(constructor);
+                }
+                q.children(node);
+                q.pop_scope();
+            }
+            // Companion members are reached through the enclosing type, so they
+            // belong to its scope rather than a nested one.
+            "companion_object" => q.children(node),
+            "function_declaration" => {
+                let Some(name_node) = node.child_by_field_name("name") else {
+                    return;
+                };
+                let name = self.text(name_node);
+                let kind = if self.in_type_scope() {
+                    SymbolKind::Method
+                } else {
+                    SymbolKind::Function
+                };
+                let end = node
+                    .child_by_field_name("body")
+                    .map(|b| b.start_byte())
+                    .or_else(|| self.first_brace(node));
+                self.push_symbol(
+                    node,
+                    name_node,
+                    name,
+                    kind,
+                    self.kotlin_is_public(node),
+                    end,
+                );
+                let caller = self.caller_name(name);
+                self.enter_callable(caller, q, |q| q.children(node));
+            }
+            "property_declaration" => {
+                // A `val` inside a function body is a local, not a declaration.
+                if !self.at_top_level() {
+                    q.children(node);
+                    return;
+                }
+                let text = self.text(node);
+                let kind = if text.contains("const val") {
+                    SymbolKind::Constant
+                } else {
+                    SymbolKind::Variable
+                };
+                let mut declarations = Vec::new();
+                collect_kinds(node, &["variable_declaration"], 1, &mut declarations);
+                let exported = self.kotlin_is_public(node);
+                for declaration in declarations {
+                    if let Some(name_node) = declaration.named_child(0) {
+                        let name = self.text(name_node);
+                        self.push_symbol(
+                            node,
+                            name_node,
+                            name,
+                            kind,
+                            exported,
+                            Some(declaration.end_byte()),
+                        );
+                    }
+                }
+                q.children(node);
+            }
+            "enum_entry" => {
+                if let Some(name_node) = node.named_child(0) {
+                    let name = self.text(name_node);
+                    self.push_symbol(
+                        node,
+                        name_node,
+                        name,
+                        SymbolKind::Constant,
+                        true,
+                        Some(node.end_byte()),
+                    );
+                }
+            }
+            "call_expression" => {
+                if let Some(target) = node.named_child(0) {
+                    match target.kind() {
+                        "identifier" => {
+                            let name = self.text(target);
+                            self.push_call(node, name, None);
+                        }
+                        "navigation_expression" => {
+                            let receiver =
+                                target.named_child(0).map(|n| compact_expr(self.text(n)));
+                            if let Some(callee) = target.named_child(1) {
+                                self.push_call(
+                                    node,
+                                    self.text(callee),
+                                    receiver.as_deref().filter(|r| !r.is_empty()),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                q.children(node);
+            }
+            "line_comment" | "multiline_comment" | "string_literal" | "character_literal" => {}
+            _ => q.children(node),
+        }
+    }
+
+    /// `class Store(private val db: Db)` — constructor parameters declared
+    /// `val`/`var` are properties of the type.
+    fn kotlin_constructor_properties(&mut self, constructor: Node) {
+        let mut parameters = Vec::new();
+        collect_kinds(constructor, &["class_parameter"], 2, &mut parameters);
+        for parameter in parameters {
+            let text = self.text(parameter);
+            if !text.contains("val ") && !text.contains("var ") {
+                continue;
+            }
+            let Some(name_node) = parameter
+                .named_children(&mut parameter.walk())
+                .find(|c| c.kind() == "identifier")
+            else {
+                continue;
+            };
+            let name = self.text(name_node);
+            let exported = !text.contains("private") && !text.contains("internal");
+            self.push_symbol(
+                parameter,
+                name_node,
+                name,
+                SymbolKind::Variable,
+                exported,
+                Some(parameter.end_byte()),
+            );
+        }
+    }
+
+    /// Kotlin declarations are public unless a modifier says otherwise.
+    fn kotlin_is_public(&self, node: Node) -> bool {
+        let mut cursor = node.walk();
+        let modifiers = node
+            .named_children(&mut cursor)
+            .find(|c| c.kind() == "modifiers");
+        match modifiers {
+            Some(modifiers) => {
+                let text = self.text(modifiers);
+                !text.contains("private")
+                    && !text.contains("internal")
+                    && !text.contains("protected")
+            }
+            None => true,
+        }
+    }
+
+    // ── Swift ──────────────────────────────────────────────────────────────
+
+    fn visit_swift<'t>(&mut self, node: Node<'t>, q: &mut Queue<'_, 't>) {
+        match node.kind() {
+            "import_declaration" => {
+                let module = compact_expr(self.text(node))
+                    .trim_start_matches("import")
+                    .trim()
+                    .rsplit(' ')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                if !module.is_empty() {
+                    self.push_import(node, &module, Vec::new());
+                }
+            }
+            "protocol_declaration" => {
+                let Some(name_node) = node.child_by_field_name("name") else {
+                    return;
+                };
+                let name = self.text(name_node);
+                let exported = self.swift_is_public(node);
+                self.push_symbol(
+                    node,
+                    name_node,
+                    name,
+                    SymbolKind::Interface,
+                    exported,
+                    self.first_brace(node),
+                );
+                self.push_scope(name, ScopeKind::Type, Container::Interface, exported);
+                q.body_of(node);
+                q.pop_scope();
+            }
+            "class_declaration" => {
+                let Some(name_node) = node.child_by_field_name("name") else {
+                    return;
+                };
+                // The grammar uses one node for class, struct, actor, enum and
+                // extension; the keyword decides which.
+                let name = compact_expr(self.text(name_node));
+                let extension = has_child(node, "extension");
+                let kind = if has_child(node, "struct") {
+                    SymbolKind::Struct
+                } else if has_child(node, "enum") {
+                    SymbolKind::Enum
+                } else {
+                    SymbolKind::Class
+                };
+                let exported = self.swift_is_public(node);
+                // An extension adds to an existing type rather than declaring
+                // one, so it contributes members, not a symbol.
+                if !extension {
+                    self.push_symbol(
+                        node,
+                        name_node,
+                        &name,
+                        kind,
+                        exported,
+                        self.first_brace(node),
+                    );
+                }
+                self.push_scope(&name, ScopeKind::Type, Container::Plain, exported);
+                q.body_of(node);
+                q.pop_scope();
+            }
+            "function_declaration"
+            | "protocol_function_declaration"
+            | "init_declaration"
+            | "deinit_declaration" => {
+                let name = match node.child_by_field_name("name") {
+                    Some(name_node) => (self.text(name_node), name_node),
+                    None if node.kind() == "init_declaration" => ("init", node),
+                    None => return,
+                };
+                let (name, name_node) = name;
+                let kind = if self.in_type_scope() {
+                    SymbolKind::Method
+                } else {
+                    SymbolKind::Function
+                };
+                let end = node
+                    .child_by_field_name("body")
+                    .map(|b| b.start_byte())
+                    .or_else(|| self.first_brace(node));
+                self.push_symbol(node, name_node, name, kind, self.swift_is_public(node), end);
+                let caller = self.caller_name(name);
+                self.enter_callable(caller, q, |q| q.children(node));
+            }
+            "property_declaration" => {
+                if !self.at_top_level() {
+                    q.children(node);
+                    return;
+                }
+                // `let` or `var` is held by the binding pattern.
+                let binding = child_of_kind(node, "value_binding_pattern")
+                    .map(|b| self.text(b))
+                    .unwrap_or_default();
+                let kind = if binding.contains("let") {
+                    SymbolKind::Constant
+                } else {
+                    SymbolKind::Variable
+                };
+                let exported = self.swift_is_public(node);
+                let mut patterns = Vec::new();
+                collect_kinds(node, &["pattern"], 2, &mut patterns);
+                for pattern in patterns {
+                    let Some(name_node) = pattern.child_by_field_name("bound_identifier") else {
+                        continue;
+                    };
+                    let name = self.text(name_node);
+                    self.push_symbol(
+                        node,
+                        name_node,
+                        name,
+                        kind,
+                        exported,
+                        Some(pattern.end_byte()),
+                    );
+                }
+                q.children(node);
+            }
+            "enum_entry" => {
+                let mut cursor = node.walk();
+                let names: Vec<Node> = node
+                    .named_children(&mut cursor)
+                    .filter(|c| c.kind() == "simple_identifier")
+                    .collect();
+                for name_node in names {
+                    let name = self.text(name_node);
+                    self.push_symbol(
+                        node,
+                        name_node,
+                        name,
+                        SymbolKind::Constant,
+                        true,
+                        Some(node.end_byte()),
+                    );
+                }
+            }
+            "call_expression" => {
+                if let Some(target) = node.named_child(0) {
+                    match target.kind() {
+                        "simple_identifier" => {
+                            let name = self.text(target);
+                            self.push_call(node, name, None);
+                        }
+                        "navigation_expression" => {
+                            let receiver = target
+                                .child_by_field_name("target")
+                                .map(|n| compact_expr(self.text(n)));
+                            let callee = target
+                                .child_by_field_name("suffix")
+                                .and_then(|s| s.child_by_field_name("suffix"))
+                                .map(|n| self.text(n));
+                            if let Some(callee) = callee {
+                                self.push_call(
+                                    node,
+                                    callee,
+                                    receiver.as_deref().filter(|r| !r.is_empty()),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                q.children(node);
+            }
+            "comment" | "multiline_comment" | "line_string_literal" | "raw_string_literal" => {}
+            _ => q.children(node),
+        }
+    }
+
+    /// Swift defaults to `internal`; only `public` and `open` leave the module.
+    fn swift_is_public(&self, node: Node) -> bool {
+        let mut cursor = node.walk();
+        let modifiers = node
+            .named_children(&mut cursor)
+            .find(|c| c.kind() == "modifiers");
+        match modifiers {
+            Some(modifiers) => {
+                let text = self.text(modifiers);
+                text.contains("public") || text.contains("open")
+            }
+            // A member of a protocol is part of its contract.
+            None => self.container() == Container::Interface,
+        }
+    }
+
+    // ── Scala ──────────────────────────────────────────────────────────────
+
+    fn visit_scala<'t>(&mut self, node: Node<'t>, q: &mut Queue<'_, 't>) {
+        match node.kind() {
+            "package_clause" => {
+                let Some(name_node) = node.child_by_field_name("name") else {
+                    q.children(node);
+                    return;
+                };
+                let name = compact_expr(self.text(name_node));
+                self.push_symbol(
+                    node,
+                    name_node,
+                    &name,
+                    SymbolKind::Module,
+                    true,
+                    Some(name_node.end_byte()),
+                );
+                self.push_scope(&name, ScopeKind::Module, Container::Plain, true);
+                // `package a.b` without a block covers the rest of the file.
+                if let Some(body) = node.child_by_field_name("body") {
+                    q.visit(body);
+                    q.pop_scope();
+                }
+            }
+            "import_declaration" => {
+                let mut cursor = node.walk();
+                let mut path = Vec::new();
+                let mut names = Vec::new();
+                for child in node.named_children(&mut cursor) {
+                    match child.kind() {
+                        "namespace_selectors" => {
+                            let mut inner = child.walk();
+                            names.extend(
+                                child
+                                    .named_children(&mut inner)
+                                    .map(|n| self.text(n).to_string()),
+                            );
+                        }
+                        "wildcard" => names.push("*".to_string()),
+                        _ => path.push(compact_expr(self.text(child))),
+                    }
+                }
+                let module = path.join(".");
+                if module.is_empty() && names.is_empty() {
+                    return;
+                }
+                let bindings = if names.is_empty() {
+                    let local = module.rsplit('.').next().unwrap_or(&module).to_string();
+                    vec![(local, module.clone())]
+                } else {
+                    names
+                        .iter()
+                        .map(|n| (n.clone(), format!("{module}.{n}")))
+                        .collect()
+                };
+                self.push_import_bound(node, &module, names, bindings);
+            }
+            "class_definition" | "object_definition" | "trait_definition" | "enum_definition" => {
+                let Some(name_node) = node.child_by_field_name("name") else {
+                    return;
+                };
+                let name = self.text(name_node);
+                let (kind, container) = match node.kind() {
+                    "trait_definition" => (SymbolKind::Trait, Container::Trait),
+                    "enum_definition" => (SymbolKind::Enum, Container::Plain),
+                    _ => (SymbolKind::Class, Container::Plain),
+                };
+                let exported = self.scala_is_public(node);
+                self.push_symbol(
+                    node,
+                    name_node,
+                    name,
+                    kind,
+                    exported,
+                    node.child_by_field_name("body")
+                        .map(|b| b.start_byte())
+                        .or(Some(node.end_byte())),
+                );
+                self.push_scope(name, ScopeKind::Type, container, exported);
+                q.children(node);
+                q.pop_scope();
+            }
+            "function_definition" | "function_declaration" => {
+                let Some(name_node) = node.child_by_field_name("name") else {
+                    return;
+                };
+                let name = self.text(name_node);
+                let kind = if self.in_type_scope() {
+                    SymbolKind::Method
+                } else {
+                    SymbolKind::Function
+                };
+                let end = node
+                    .child_by_field_name("body")
+                    .map(|b| b.start_byte())
+                    .or(Some(node.end_byte()));
+                self.push_symbol(node, name_node, name, kind, self.scala_is_public(node), end);
+                let caller = self.caller_name(name);
+                self.enter_callable(caller, q, |q| q.children(node));
+            }
+            "val_definition" | "val_declaration" | "var_definition" | "var_declaration" => {
+                let kind = if node.kind().starts_with("val") {
+                    SymbolKind::Constant
+                } else {
+                    SymbolKind::Variable
+                };
+                let exported = self.scala_is_public(node);
+                if let Some(pattern) = node.child_by_field_name("pattern") {
+                    let name = self.text(pattern);
+                    if pattern.kind() == "identifier" {
+                        self.push_symbol(
+                            node,
+                            pattern,
+                            name,
+                            kind,
+                            exported,
+                            node.child_by_field_name("value").map(|v| v.start_byte()),
+                        );
+                    }
+                }
+                q.children(node);
+            }
+            "type_definition" => {
+                if let Some(name_node) = node.child_by_field_name("name") {
+                    let name = self.text(name_node);
+                    self.push_symbol(
+                        node,
+                        name_node,
+                        name,
+                        SymbolKind::TypeAlias,
+                        self.scala_is_public(node),
+                        Some(node.end_byte()),
+                    );
+                }
+            }
+            "call_expression" => {
+                if let Some(function) = node.child_by_field_name("function") {
+                    match function.kind() {
+                        "identifier" | "operator_identifier" => {
+                            let name = self.text(function);
+                            self.push_call(node, name, None);
+                        }
+                        "field_expression" => {
+                            let callee = self
+                                .field_text(function, "field")
+                                .or_else(|| function.named_child(1).map(|n| self.text(n)));
+                            let receiver = self
+                                .field_text(function, "value")
+                                .or_else(|| function.named_child(0).map(|n| self.text(n)))
+                                .map(compact_expr);
+                            if let Some(callee) = callee {
+                                self.push_call(
+                                    node,
+                                    callee,
+                                    receiver.as_deref().filter(|r| !r.is_empty()),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                q.children(node);
+            }
+            "comment" | "block_comment" | "string" | "interpolated_string_expression" => {}
+            _ => q.children(node),
+        }
+    }
+
+    /// Scala defaults to public.
+    fn scala_is_public(&self, node: Node) -> bool {
+        let mut cursor = node.walk();
+        let modifiers = node
+            .named_children(&mut cursor)
+            .find(|c| c.kind() == "modifiers");
+        match modifiers {
+            Some(modifiers) => !self.text(modifiers).contains("private"),
+            None => true,
+        }
+    }
+
+    // ── Dart ───────────────────────────────────────────────────────────────
+
+    fn visit_dart<'t>(&mut self, node: Node<'t>, q: &mut Queue<'_, 't>) {
+        match node.kind() {
+            "import_or_export" => {
+                let text = compact_expr(self.text(node));
+                let Some(uri) = dart_import_uri(&text) else {
+                    return;
+                };
+                let alias = text
+                    .split_once(" as ")
+                    .map(|(_, rest)| {
+                        rest.trim()
+                            .trim_end_matches(';')
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("")
+                            .to_string()
+                    })
+                    .filter(|a| !a.is_empty());
+                let bindings = alias.map(|a| vec![(a, uri.clone())]).unwrap_or_default();
+                self.push_import_bound(node, &uri, Vec::new(), bindings);
+            }
+            "class_declaration"
+            | "mixin_declaration"
+            | "extension_declaration"
+            | "enum_declaration" => {
+                let Some(name_node) = node.child_by_field_name("name") else {
+                    q.children(node);
+                    return;
+                };
+                let name = self.text(name_node);
+                let kind = match node.kind() {
+                    "mixin_declaration" => SymbolKind::Trait,
+                    "enum_declaration" => SymbolKind::Enum,
+                    _ => SymbolKind::Class,
+                };
+                let exported = dart_is_public(name);
+                // An extension adds members to an existing type.
+                if node.kind() != "extension_declaration" {
+                    self.push_symbol(
+                        node,
+                        name_node,
+                        name,
+                        kind,
+                        exported,
+                        self.first_brace(node),
+                    );
+                }
+                self.push_scope(name, ScopeKind::Type, Container::Plain, exported);
+                q.body_of(node);
+                q.pop_scope();
+            }
+            // A method is a signature plus a body; a top-level function is the
+            // same signature without a class around it.
+            "method_declaration"
+            | "function_signature"
+            | "getter_signature"
+            | "setter_signature"
+            | "constructor_signature"
+            | "factory_constructor_signature" => {
+                // A method is `method_declaration > method_signature >
+                // function_signature`: only the outermost node declares it.
+                if matches!(
+                    node.parent().map(|p| p.kind()),
+                    Some("method_signature") | Some("method_declaration")
+                ) {
+                    q.children(node);
+                    return;
+                }
+                let signature = if node.kind() == "method_declaration" {
+                    node.child_by_field_name("signature")
+                        .and_then(|s| s.named_child(0))
+                        .unwrap_or(node)
+                } else {
+                    node
+                };
+                let Some(name_node) = signature
+                    .child_by_field_name("name")
+                    .or_else(|| node.child_by_field_name("name"))
+                else {
+                    q.children(node);
+                    return;
+                };
+                let name = self.text(name_node);
+                let kind = if self.in_type_scope() {
+                    SymbolKind::Method
+                } else {
+                    SymbolKind::Function
+                };
+                let end = node
+                    .child_by_field_name("body")
+                    .map(|b| b.start_byte())
+                    .or_else(|| self.first_brace(node))
+                    .or(Some(node.end_byte()));
+                self.push_symbol(node, name_node, name, kind, dart_is_public(name), end);
+                let caller = self.caller_name(name);
+                self.enter_callable(caller, q, |q| q.children(node));
+            }
+            // A top-level function's body is its signature's sibling rather
+            // than its child, so the body attributes its own calls. A method's
+            // body follows a `method_signature` and is reached through its
+            // declaration instead.
+            "function_body"
+                if node
+                    .prev_named_sibling()
+                    .is_some_and(|p| p.kind() == "function_signature") =>
+            {
+                let name = node
+                    .prev_named_sibling()
+                    .and_then(|s| s.child_by_field_name("name"))
+                    .map(|n| self.text(n))
+                    .unwrap_or_default();
+                if name.is_empty() {
+                    q.children(node);
+                    return;
+                }
+                let caller = self.caller_name(name);
+                self.enter_callable(caller, q, |q| q.children(node));
+            }
+            "initialized_identifier" | "static_final_declaration" => {
+                let name_node = node
+                    .child_by_field_name("name")
+                    .or_else(|| node.named_child(0));
+                let Some(name_node) = name_node else { return };
+                let name = self.text(name_node);
+                let parent_text = node
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .map(|p| self.text(p))
+                    .unwrap_or_default();
+                let kind = if parent_text.contains("const ") || parent_text.contains("final ") {
+                    SymbolKind::Constant
+                } else {
+                    SymbolKind::Variable
+                };
+                self.push_symbol(
+                    node,
+                    name_node,
+                    name,
+                    kind,
+                    dart_is_public(name),
+                    Some(node.end_byte()),
+                );
+            }
+            "enum_constant" => {
+                if let Some(name_node) = node
+                    .child_by_field_name("name")
+                    .or_else(|| node.named_child(0))
+                {
+                    let name = self.text(name_node);
+                    self.push_symbol(
+                        node,
+                        name_node,
+                        name,
+                        SymbolKind::Constant,
+                        true,
+                        Some(node.end_byte()),
+                    );
+                }
+            }
+            "call_expression" | "new_expression" => {
+                let function = node
+                    .child_by_field_name("function")
+                    .or_else(|| node.named_child(0));
+                if let Some(function) = function {
+                    match function.kind() {
+                        "identifier" => {
+                            let name = self.text(function);
+                            self.push_call(node, name, None);
+                        }
+                        "member_expression" | "selector" | "type" => {
+                            let text = compact_expr(self.text(function));
+                            match text.rsplit_once('.') {
+                                Some((receiver, callee)) => {
+                                    self.push_call(node, callee, Some(receiver))
+                                }
+                                None => self.push_call(node, &text, None),
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                q.children(node);
+            }
+            "comment" | "documentation_comment" | "string_literal" => {}
+            _ => q.children(node),
+        }
+    }
+
+    // ── Elixir ─────────────────────────────────────────────────────────────
+    //
+    // Everything in Elixir is a call, including `defmodule` and `def`, so the
+    // visitor reads the target name to decide what a call declares.
+
+    fn visit_elixir<'t>(&mut self, node: Node<'t>, q: &mut Queue<'_, 't>) {
+        match node.kind() {
+            "call" => {
+                let target = node.child_by_field_name("target");
+                let form = target.map(|t| self.text(t)).unwrap_or_default();
+                match form {
+                    "defmodule" | "defprotocol" | "defimpl" => {
+                        let Some(name_node) = self.elixir_first_argument(node) else {
+                            q.children(node);
+                            return;
+                        };
+                        let name = compact_expr(self.text(name_node));
+                        let kind = if form == "defprotocol" {
+                            SymbolKind::Interface
+                        } else {
+                            SymbolKind::Module
+                        };
+                        self.push_symbol(
+                            node,
+                            name_node,
+                            &name,
+                            kind,
+                            true,
+                            Some(name_node.end_byte()),
+                        );
+                        self.push_scope(&name, ScopeKind::Module, Container::Plain, true);
+                        q.children(node);
+                        q.pop_scope();
+                    }
+                    "def" | "defp" | "defmacro" | "defmacrop" | "defdelegate" | "defguard" => {
+                        let Some(head) = self.elixir_first_argument(node) else {
+                            q.children(node);
+                            return;
+                        };
+                        // `def list(arg)` is a call; `def list` is a bare name.
+                        let (name_node, name) = match head.child_by_field_name("target") {
+                            Some(inner) => (inner, self.text(inner).to_string()),
+                            None => (head, compact_expr(self.text(head))),
+                        };
+                        let kind = if form.starts_with("defmacro") {
+                            SymbolKind::Macro
+                        } else {
+                            SymbolKind::Function
+                        };
+                        let exported = !form.ends_with('p');
+                        self.push_symbol(
+                            node,
+                            name_node,
+                            &name,
+                            kind,
+                            exported,
+                            Some(head.end_byte()),
+                        );
+                        let caller = self.caller_name(&name);
+                        // Visit everything but the head: `def list(arg)` is
+                        // itself a call node, and it is not a call site.
+                        self.enter_callable(caller, q, |q| {
+                            let mut cursor = node.walk();
+                            let body: Vec<Node> = node
+                                .named_children(&mut cursor)
+                                .filter(|c| c.kind() != "arguments")
+                                .collect();
+                            for child in body {
+                                q.visit(child);
+                            }
+                        });
+                    }
+                    "alias" | "import" | "require" | "use" => {
+                        let mut cursor = node.walk();
+                        let aliases: Vec<String> = child_of_kind(node, "arguments")
+                            .into_iter()
+                            .flat_map(|args| {
+                                args.named_children(&mut cursor)
+                                    .filter(|a| matches!(a.kind(), "alias" | "identifier"))
+                                    .map(|a| compact_expr(self.text(a)))
+                                    .collect::<Vec<_>>()
+                            })
+                            .collect();
+                        for module in aliases {
+                            let local = module.rsplit('.').next().unwrap_or(&module).to_string();
+                            self.push_import_bound(
+                                node,
+                                &module,
+                                Vec::new(),
+                                vec![(local, module.clone())],
+                            );
+                        }
+                        q.children(node);
+                    }
+                    "defstruct" | "defexception" => {}
+                    _ => {
+                        match target.map(|t| t.kind()) {
+                            // `Repo.all(x)`
+                            Some("dot") => {
+                                let dot = target.expect("matched above");
+                                let receiver = dot
+                                    .child_by_field_name("left")
+                                    .map(|n| compact_expr(self.text(n)));
+                                if let Some(callee) = dot.child_by_field_name("right") {
+                                    self.push_call(
+                                        node,
+                                        self.text(callee),
+                                        receiver.as_deref().filter(|r| !r.is_empty()),
+                                    );
+                                }
+                            }
+                            Some("identifier") => {
+                                self.push_call(node, form, None);
+                            }
+                            _ => {}
+                        }
+                        q.children(node);
+                    }
+                }
+            }
+            // `@max 10` is a module attribute.
+            "unary_operator" => {
+                let text = self.text(node);
+                if let Some(rest) = text.strip_prefix('@') {
+                    let name = rest
+                        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .next()
+                        .unwrap_or_default();
+                    // `@doc` and friends are documentation, not state.
+                    if !name.is_empty()
+                        && !matches!(
+                            name,
+                            "doc"
+                                | "moduledoc"
+                                | "typedoc"
+                                | "spec"
+                                | "type"
+                                | "opaque"
+                                | "behaviour"
+                                | "impl"
+                                | "derive"
+                                | "enforce_keys"
+                        )
+                    {
+                        self.push_symbol(
+                            node,
+                            node,
+                            name,
+                            SymbolKind::Constant,
+                            false,
+                            Some(node.end_byte()),
+                        );
+                        // `@max 10` parses as a call named `max`; only its
+                        // value can hold real call sites.
+                        if let Some(operand) = node.child_by_field_name("operand") {
+                            if let Some(arguments) = child_of_kind(operand, "arguments") {
+                                q.visit(arguments);
+                            }
+                            return;
+                        }
+                    }
+                }
+                q.children(node);
+            }
+            "comment" | "string" | "charlist" | "sigil" => {}
+            _ => q.children(node),
+        }
+    }
+
+    fn elixir_first_argument<'t>(&self, call: Node<'t>) -> Option<Node<'t>> {
+        child_of_kind(call, "arguments")?.named_child(0)
+    }
+
+    // ── Lua ────────────────────────────────────────────────────────────────
+
+    fn visit_lua<'t>(&mut self, node: Node<'t>, q: &mut Queue<'_, 't>) {
+        match node.kind() {
+            "function_declaration" => {
+                let Some(name_node) = node.child_by_field_name("name") else {
+                    return;
+                };
+                let local = self.lua_is_local(node);
+                let (table, name, name_node) = match name_node.kind() {
+                    "dot_index_expression" => (
+                        self.field_text(name_node, "table").map(compact_expr),
+                        self.field_text(name_node, "field").unwrap_or_default(),
+                        name_node.child_by_field_name("field").unwrap_or(name_node),
+                    ),
+                    "method_index_expression" => (
+                        self.field_text(name_node, "table").map(compact_expr),
+                        self.field_text(name_node, "method").unwrap_or_default(),
+                        name_node.child_by_field_name("method").unwrap_or(name_node),
+                    ),
+                    _ => (None, self.text(name_node), name_node),
+                };
+                if name.is_empty() {
+                    return;
+                }
+                let pushed = table.is_some();
+                if let Some(table) = &table {
+                    self.push_scope(table, ScopeKind::Type, Container::Plain, true);
+                }
+                let kind = if pushed {
+                    SymbolKind::Method
+                } else {
+                    SymbolKind::Function
+                };
+                let end = node
+                    .child_by_field_name("parameters")
+                    .map(|p| p.end_byte())
+                    .or(Some(name_node.end_byte()));
+                self.push_symbol(node, name_node, name, kind, !local, end);
+                let caller = self.caller_name(name);
+                self.enter_callable(caller, q, |q| q.body_of(node));
+                if pushed {
+                    q.pop_scope();
+                }
+            }
+            "assignment_statement" => {
+                let local = self.lua_is_local(node);
+                if self.at_top_level() {
+                    let mut names = Vec::new();
+                    collect_kinds(node, &["variable_list"], 1, &mut names);
+                    for list in names {
+                        let mut cursor = list.walk();
+                        let targets: Vec<Node> = list
+                            .named_children(&mut cursor)
+                            .filter(|c| c.kind() == "identifier")
+                            .collect();
+                        for target in targets {
+                            let name = self.text(target);
+                            let kind = if is_upper_snake(name) {
+                                SymbolKind::Constant
+                            } else {
+                                SymbolKind::Variable
+                            };
+                            self.push_symbol(
+                                node,
+                                target,
+                                name,
+                                kind,
+                                !local,
+                                Some(target.end_byte()),
+                            );
+                        }
+                    }
+                }
+                q.children(node);
+            }
+            "function_call" => {
+                let Some(name_node) = node.child_by_field_name("name") else {
+                    q.children(node);
+                    return;
+                };
+                match name_node.kind() {
+                    "identifier" => {
+                        let name = self.text(name_node);
+                        if matches!(name, "require" | "dofile" | "loadfile") {
+                            if let Some(module) = self.lua_first_string(node) {
+                                self.push_import(node, &module, Vec::new());
+                            }
+                        }
+                        self.push_call(node, name, None);
+                    }
+                    "dot_index_expression" | "method_index_expression" => {
+                        let receiver = self.field_text(name_node, "table").map(compact_expr);
+                        let callee = self
+                            .field_text(name_node, "field")
+                            .or_else(|| self.field_text(name_node, "method"));
+                        if let Some(callee) = callee {
+                            self.push_call(
+                                node,
+                                callee,
+                                receiver.as_deref().filter(|r| !r.is_empty()),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                q.children(node);
+            }
+            "comment" | "string" => {}
+            _ => q.children(node),
+        }
+    }
+
+    /// Is this declaration preceded by `local`? The keyword is not part of the
+    /// declaration node, and its parent is the whole chunk.
+    fn lua_is_local(&self, node: Node) -> bool {
+        if self.text(node).starts_with("local") {
+            return true;
+        }
+        let before = std::str::from_utf8(&self.src[..node.start_byte()]).unwrap_or("");
+        before.trim_end().ends_with("local")
+    }
+
+    fn lua_first_string(&self, call: Node) -> Option<String> {
+        let args = call.child_by_field_name("arguments")?;
+        let mut cursor = args.walk();
+        let first = args
+            .named_children(&mut cursor)
+            .find(|a| a.kind() == "string")?;
+        Some(string_literal_value(self.text(first)))
+    }
+
     // ── C# ─────────────────────────────────────────────────────────────────
 
     fn visit_cs<'t>(&mut self, node: Node<'t>, q: &mut Queue<'_, 't>) {
@@ -3420,6 +4488,14 @@ fn java_modifiers(node: Node) -> Option<Node> {
 
 // ── Extraction helpers ─────────────────────────────────────────────────────────
 
+/// The first child of `node` with this kind. Several grammars expose a
+/// construct's parts as plain children rather than named fields.
+fn child_of_kind<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
+    let mut cursor = node.walk();
+    let found = node.named_children(&mut cursor).find(|c| c.kind() == kind);
+    found
+}
+
 fn has_child(node: Node, kind: &str) -> bool {
     let mut cursor = node.walk();
     let found = node.children(&mut cursor).any(|c| c.kind() == kind);
@@ -3667,9 +4743,14 @@ fn extract_routes(lang: Lang, rel: &Arc<str>, text: &str, routes: &mut Vec<Route
         Lang::Ruby => ruby_routes(rel, text, routes, &lines),
         // Symfony attribute routes come from the AST walk; these are Laravel's.
         Lang::Php => php_routes_text(rel, text, routes, &lines),
-        // Java and C# routes come from attributes during the AST walk; C and
-        // C++ have no dominant framework convention to key on.
-        Lang::Java | Lang::CSharp | Lang::C | Lang::Cpp => {}
+        Lang::Kotlin => kotlin_routes(rel, text, routes, &lines),
+        Lang::Swift => swift_routes(rel, text, routes, &lines),
+        Lang::Elixir => elixir_routes(rel, text, routes, &lines),
+        // Java and C# routes come from attributes during the AST walk. The rest
+        // have no dominant in-source convention to key on: Scala and Dart
+        // declare routes in configuration or not at all, and Lua's web
+        // frameworks share no shape.
+        Lang::Java | Lang::CSharp | Lang::C | Lang::Cpp | Lang::Scala | Lang::Dart | Lang::Lua => {}
     }
 }
 
@@ -3983,6 +5064,194 @@ fn go_routes(rel: &Arc<str>, text: &str, routes: &mut Vec<Route>, lines: &LazyLi
             lines.line(whole.start()),
         );
     }
+}
+
+/// A leading underscore is Dart's privacy marker.
+fn dart_is_public(name: &str) -> bool {
+    !name.starts_with('_')
+}
+
+/// The quoted URI of a Dart import or export.
+fn dart_import_uri(text: &str) -> Option<String> {
+    let start = text.find(['\'', '"'])?;
+    let quote = text.as_bytes()[start];
+    let rest = &text[start + 1..];
+    let end = rest.find(quote as char)?;
+    let uri = &rest[..end];
+    (!uri.is_empty()).then(|| uri.to_string())
+}
+
+/// `App.Accounts.User` → `app/accounts/user`: Elixir modules are CamelCase,
+/// their files snake_case.
+fn elixir_module_path(module: &str) -> String {
+    let mut out = String::with_capacity(module.len() + 8);
+    for (index, segment) in module.split('.').enumerate() {
+        if index > 0 {
+            out.push('/');
+        }
+        let mut previous_lower = false;
+        for ch in segment.chars() {
+            if ch.is_uppercase() {
+                if previous_lower {
+                    out.push('_');
+                }
+                out.extend(ch.to_lowercase());
+                previous_lower = false;
+            } else {
+                out.push(ch);
+                previous_lower = ch.is_lowercase() || ch.is_numeric();
+            }
+        }
+    }
+    out
+}
+
+/// Spring on Kotlin: `@GetMapping("/users")` above a `fun`, under the
+/// controller's `@RequestMapping`. The annotations are separate nodes from the
+/// declaration they apply to in this grammar, so they are read from the text.
+fn kotlin_routes(rel: &Arc<str>, text: &str, routes: &mut Vec<Route>, lines: &LazyLines) {
+    let mut prefix = String::new();
+    let mut pending: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        let offset = line.as_ptr() as usize - text.as_ptr() as usize;
+        let code = strip_line_comment(line, b'/').trim();
+        if let Some(rest) = code.strip_prefix("@RequestMapping") {
+            if let Some(path) = first_quoted(rest) {
+                prefix = path.to_string();
+            }
+            continue;
+        }
+        let verb = ["Get", "Post", "Put", "Patch", "Delete"]
+            .into_iter()
+            .find(|verb| code.starts_with(&format!("@{verb}Mapping")));
+        if let Some(verb) = verb {
+            let path = first_quoted(code).unwrap_or("").to_string();
+            pending.push((verb.to_ascii_uppercase(), path));
+            continue;
+        }
+        if pending.is_empty() {
+            continue;
+        }
+        // The first `fun` after the annotations is the handler.
+        let Some(at) = code.find("fun ") else {
+            continue;
+        };
+        if at > 0 && !code[..at].chars().all(|c| c.is_alphabetic() || c == ' ') {
+            continue;
+        }
+        let handler: String = code[at + 4..]
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        for (verb, path) in pending.drain(..) {
+            push_route(
+                routes,
+                rel,
+                &verb,
+                &join_route(&prefix, &path),
+                &handler,
+                lines.line(offset),
+            );
+        }
+    }
+}
+
+/// Vapor: `app.get("users", ":id") { … }`. Only the framework's own receivers
+/// count, so a `cache.get("key")` is not mistaken for a route.
+fn swift_routes(rel: &Arc<str>, text: &str, routes: &mut Vec<Route>, lines: &LazyLines) {
+    static ROUTE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?m)\b(app|routes|route|builder|group|protected)\s*\.\s*(get|post|put|patch|delete)\s*\(([^)]*)\)"#,
+        )
+        .expect("valid regex")
+    });
+    for capture in ROUTE.captures_iter(text) {
+        let verb = capture.get(2).map(|m| m.as_str()).unwrap_or_default();
+        let arguments = capture.get(3).map(|m| m.as_str()).unwrap_or_default();
+        let segments: Vec<&str> = arguments
+            .split(',')
+            .filter_map(|argument| first_quoted(argument))
+            .collect();
+        if segments.is_empty() {
+            continue;
+        }
+        let whole = capture.get(0).expect("group 0 always matches");
+        push_route(
+            routes,
+            rel,
+            &verb.to_ascii_uppercase(),
+            &format!("/{}", segments.join("/")),
+            "",
+            lines.line(whole.start()),
+        );
+    }
+}
+
+/// Phoenix: `get "/users", UserController, :index` inside `scope "/api" do`.
+fn elixir_routes(rel: &Arc<str>, text: &str, routes: &mut Vec<Route>, lines: &LazyLines) {
+    const VERBS: &[&str] = &["get", "post", "put", "patch", "delete", "head", "options"];
+    let mut depth = 0usize;
+    let mut prefixes: Vec<(usize, String)> = Vec::new();
+    for line in text.lines() {
+        let offset = line.as_ptr() as usize - text.as_ptr() as usize;
+        let code = strip_line_comment(line, b'#').trim();
+        if code == "end" {
+            depth = depth.saturating_sub(1);
+            prefixes.retain(|(at, _)| *at < depth);
+            continue;
+        }
+        if let Some(rest) = code.strip_prefix("scope ") {
+            if code.ends_with(" do") {
+                if let Some(path) = first_quoted(rest) {
+                    prefixes.push((depth, path.to_string()));
+                }
+                depth += 1;
+            }
+            continue;
+        }
+        if code.ends_with(" do") || code.ends_with("do") && code.len() == 2 {
+            depth += 1;
+            continue;
+        }
+        let Some((verb, rest)) = code.split_once(char::is_whitespace) else {
+            continue;
+        };
+        if !VERBS.contains(&verb) {
+            continue;
+        }
+        let Some(path) = first_quoted(rest) else {
+            continue;
+        };
+        // `get "/users", UserController, :index`
+        let mut parts = rest.split(',').skip(1).map(str::trim);
+        let controller = parts.next().unwrap_or("").trim();
+        let action = parts.next().unwrap_or("").trim_start_matches(':').trim();
+        let handler = match (controller.is_empty(), action.is_empty()) {
+            (true, _) => String::new(),
+            (false, true) => controller.to_string(),
+            (false, false) => format!("{controller}.{action}"),
+        };
+        let prefix = prefixes
+            .iter()
+            .fold(String::new(), |acc, (_, p)| join_route(&acc, p));
+        push_route(
+            routes,
+            rel,
+            &verb.to_ascii_uppercase(),
+            &join_route(&prefix, path),
+            &handler,
+            lines.line(offset),
+        );
+    }
+}
+
+/// The first single- or double-quoted run in `text`.
+fn first_quoted(text: &str) -> Option<&str> {
+    let start = text.find(['\'', '"'])?;
+    let quote = text.as_bytes()[start];
+    let rest = &text[start + 1..];
+    let end = rest.find(quote as char)?;
+    Some(&rest[..end])
 }
 
 /// Drop a trailing line comment, ignoring a marker inside a quoted string —
@@ -5244,6 +6513,13 @@ impl<'g> Resolver<'g> {
             Lang::CSharp => self.resolve_dotted(&imp.to_module, &["cs"]),
             Lang::Ruby => self.resolve_ruby(&imp.from_file, &imp.to_module),
             Lang::Php => self.resolve_php(&imp.from_file, &imp.to_module),
+            Lang::Kotlin => self.resolve_dotted(&imp.to_module, &["kt", "kts"]),
+            Lang::Scala => self.resolve_dotted(&imp.to_module, &["scala"]),
+            // Swift imports name a module, never a file in the repository.
+            Lang::Swift => None,
+            Lang::Dart => self.resolve_dart(&imp.from_file, &imp.to_module),
+            Lang::Elixir => self.resolve_elixir(&imp.to_module),
+            Lang::Lua => self.resolve_lua(&imp.from_file, &imp.to_module),
         }
     }
 
@@ -5494,6 +6770,71 @@ impl<'g> Resolver<'g> {
             );
         }
         self.resolve_dotted(&spec.replace('\\', "."), &["php"])
+    }
+
+    /// `package:app/models/user.dart` lives under `lib/`; a relative URI
+    /// resolves against the importing file.
+    fn resolve_dart(&self, from: &str, spec: &str) -> Option<String> {
+        if let Some(rest) = spec.strip_prefix("package:") {
+            // `package:<name>/<path>` maps to `<name>`'s lib directory, which
+            // in this repository is either `lib/` or a package subdirectory.
+            let (package, path) = rest.split_once('/')?;
+            return self.first_existing([
+                format!("lib/{path}"),
+                format!("{package}/lib/{path}"),
+                format!("packages/{package}/lib/{path}"),
+                path.to_string(),
+            ]);
+        }
+        if spec.starts_with("dart:") {
+            return None;
+        }
+        let relative = resolve_relative(parent_dir(from), spec);
+        self.first_existing(
+            relative
+                .into_iter()
+                .chain([spec.to_string(), format!("lib/{spec}")]),
+        )
+    }
+
+    /// `App.Accounts.User` → `lib/app/accounts/user.ex`, plus the `test/` and
+    /// `apps/*/lib` layouts an umbrella project uses.
+    fn resolve_elixir(&self, module: &str) -> Option<String> {
+        if module.is_empty() {
+            return None;
+        }
+        let path = elixir_module_path(module);
+        let candidates = [
+            format!("lib/{path}.ex"),
+            format!("lib/{path}.exs"),
+            format!("{path}.ex"),
+            format!("test/{path}.exs"),
+        ];
+        if let Some(found) = self.first_existing(candidates) {
+            return Some(found);
+        }
+        // Umbrella apps nest another lib directory under apps/<app>.
+        let suffix = format!("/lib/{path}.ex");
+        self.graph
+            .files
+            .keys()
+            .find(|candidate| candidate.ends_with(&suffix))
+            .map(|candidate| candidate.to_string())
+    }
+
+    /// `require("lib.util")` and `require("lib/util")` both name `lib/util.lua`.
+    fn resolve_lua(&self, from: &str, spec: &str) -> Option<String> {
+        if spec.is_empty() {
+            return None;
+        }
+        let path = spec.replace('.', "/");
+        self.first_existing([
+            format!("{path}.lua"),
+            format!("{path}/init.lua"),
+            join_path(parent_dir(from), &format!("{path}.lua")),
+            format!("lua/{path}.lua"),
+            format!("src/{path}.lua"),
+        ])
     }
 
     /// `#include "a/b.h"`: relative to the including file first, then the
@@ -6347,6 +7688,567 @@ end
                 None,
             ],
             "a gem resolves to nothing"
+        );
+    }
+
+    // ── Kotlin ──
+
+    #[test]
+    fn kotlin_classes_interfaces_properties_and_calls() {
+        let code = "package com.app.api\n\
+\n\
+import com.app.db.Pool\n\
+import com.app.model.*\n\
+\n\
+interface UserService {\n\
+    fun all(): List<User>\n\
+}\n\
+\n\
+enum class Role {\n\
+    ADMIN,\n\
+    GUEST\n\
+}\n\
+\n\
+class UserStore(private val db: Pool, val name: String) : UserService {\n\
+    companion object {\n\
+        const val MAX = 10\n\
+    }\n\
+\n\
+    override fun all(): List<User> {\n\
+        val rows = db.query(\"select 1\")\n\
+        return Repo.wrap(rows)\n\
+    }\n\
+\n\
+    private fun audit() {\n\
+        helper()\n\
+    }\n\
+}\n\
+\n\
+object Registry {\n\
+    val items = 0\n\
+}\n\
+\n\
+fun topLevel(): Int = 1\n";
+        let facts = extract_with_lang("src/main/kotlin/UserStore.kt", Lang::Kotlin, code);
+        assert_eq!(facts.language, Some(Lang::Kotlin));
+        assert!(!facts.has_parse_errors, "realistic Kotlin parses cleanly");
+
+        assert_eq!(sym(&facts, "UserService").kind, SymbolKind::Interface);
+        assert_eq!(sym(&facts, "Role").kind, SymbolKind::Enum);
+        assert_eq!(sym(&facts, "ADMIN").kind, SymbolKind::Constant);
+        assert_eq!(sym(&facts, "UserStore").kind, SymbolKind::Class);
+        assert_eq!(sym(&facts, "Registry").kind, SymbolKind::Class);
+        assert_eq!(sym(&facts, "MAX").kind, SymbolKind::Constant);
+        assert_eq!(sym(&facts, "topLevel").kind, SymbolKind::Function);
+        assert_eq!(sym(&facts, "all").kind, SymbolKind::Method);
+
+        // A constructor `val` is a property of the type.
+        assert_eq!(sym(&facts, "db").kind, SymbolKind::Variable);
+        assert_eq!(sym(&facts, "db").parent.as_deref(), Some("UserStore"));
+        assert!(!sym(&facts, "db").exported, "private val");
+        assert!(sym(&facts, "name").exported);
+
+        assert!(sym(&facts, "topLevel").exported);
+        assert!(!sym(&facts, "audit").exported);
+        // A companion member belongs to the enclosing type.
+        assert_eq!(sym(&facts, "MAX").parent.as_deref(), Some("UserStore"));
+
+        let imports: Vec<&str> = facts.imports.iter().map(|i| i.to_module.as_str()).collect();
+        assert_eq!(imports, vec!["com.app.db.Pool", "com.app.model.*"]);
+
+        assert!(has_call(&facts, "UserStore.all", "query"));
+        assert!(has_call(&facts, "UserStore.all", "wrap"));
+        assert!(has_call(&facts, "UserStore.audit", "helper"));
+        let wrap = facts
+            .call_edges
+            .iter()
+            .find(|e| e.callee == "wrap")
+            .expect("call to wrap");
+        assert_eq!(wrap.qualifier.as_deref(), Some("Repo"));
+    }
+
+    #[test]
+    fn spring_routes_on_kotlin_controllers() {
+        let code = "@RestController\n\
+@RequestMapping(\"/api/users\")\n\
+class UserController(private val service: UserService) {\n\
+\n\
+    @GetMapping\n\
+    fun list(): List<User> = service.all()\n\
+\n\
+    @GetMapping(\"/{id}\")\n\
+    fun get(@PathVariable id: Long): User = service.find(id)\n\
+\n\
+    @PostMapping(\"/\")\n\
+    fun create(@RequestBody user: User): User {\n\
+        return service.save(user)\n\
+    }\n\
+}\n";
+        let facts = extract_with_lang("src/UserController.kt", Lang::Kotlin, code);
+        let routes: Vec<(&str, &str, &str)> = facts
+            .routes
+            .iter()
+            .map(|r| (r.method.as_str(), r.path.as_str(), r.handler.as_str()))
+            .collect();
+        assert_eq!(
+            routes,
+            vec![
+                ("GET", "/api/users", "list"),
+                ("GET", "/api/users/{id}", "get"),
+                ("POST", "/api/users", "create"),
+            ]
+        );
+    }
+
+    // ── Swift ──
+
+    #[test]
+    fn swift_protocols_types_extensions_and_calls() {
+        let code = r#"
+import Foundation
+
+public protocol Service {
+    func find(id: Int) -> User?
+}
+
+public final class UserStore: Service {
+    public static let shared = UserStore()
+    private var cache: [Int: User] = [:]
+
+    public func find(id: Int) -> User? {
+        Logger.log("looking up")
+        return cache[id]
+    }
+
+    func helper() {
+        self.find(id: 1)
+    }
+}
+
+struct User {
+    let id: Int
+}
+
+enum Role {
+    case admin
+    case guest
+}
+
+extension UserStore {
+    func extra() {
+        helper()
+    }
+}
+
+func topLevel() -> Int { return 1 }
+"#;
+        let facts = extract_with_lang("Sources/App/UserStore.swift", Lang::Swift, code);
+        assert_eq!(facts.language, Some(Lang::Swift));
+
+        assert_eq!(sym(&facts, "Service").kind, SymbolKind::Interface);
+        assert_eq!(sym(&facts, "UserStore").kind, SymbolKind::Class);
+        assert_eq!(sym(&facts, "User").kind, SymbolKind::Struct);
+        assert_eq!(sym(&facts, "Role").kind, SymbolKind::Enum);
+        assert_eq!(sym(&facts, "admin").kind, SymbolKind::Constant);
+        assert_eq!(sym(&facts, "shared").kind, SymbolKind::Constant);
+        assert_eq!(sym(&facts, "cache").kind, SymbolKind::Variable);
+        assert_eq!(sym(&facts, "topLevel").kind, SymbolKind::Function);
+
+        // Swift defaults to internal: only `public` and `open` are exported.
+        assert!(sym(&facts, "UserStore").exported);
+        assert!(!sym(&facts, "helper").exported);
+        assert!(!sym(&facts, "cache").exported);
+        assert!(
+            sym(&facts, "find").exported,
+            "the protocol requirement is part of its contract"
+        );
+
+        // An extension contributes members to the type it extends.
+        assert_eq!(sym(&facts, "extra").parent.as_deref(), Some("UserStore"));
+        assert_eq!(
+            facts
+                .symbols
+                .iter()
+                .filter(|s| s.name == "UserStore")
+                .count(),
+            1,
+            "an extension does not declare a second type"
+        );
+
+        assert_eq!(
+            facts
+                .imports
+                .iter()
+                .map(|i| i.to_module.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Foundation"]
+        );
+        assert!(has_call(&facts, "UserStore.find", "log"));
+        assert!(has_call(&facts, "UserStore.helper", "find"));
+        assert!(has_call(&facts, "UserStore.extra", "helper"));
+    }
+
+    #[test]
+    fn vapor_routes_only_from_framework_receivers() {
+        let facts = extract_with_lang(
+            "Sources/App/routes.swift",
+            Lang::Swift,
+            "func routes(_ app: Application) throws {\n    app.get(\"health\") { req in \"ok\" }\n    app.post(\"users\", \":id\") { req in try await create(req) }\n    let value = cache.get(\"some-key\")\n}\n",
+        );
+        let routes: Vec<(&str, &str)> = facts
+            .routes
+            .iter()
+            .map(|r| (r.method.as_str(), r.path.as_str()))
+            .collect();
+        assert_eq!(
+            routes,
+            vec![("GET", "/health"), ("POST", "/users/:id")],
+            "a cache lookup is not a route"
+        );
+    }
+
+    // ── Scala ──
+
+    #[test]
+    fn scala_traits_objects_and_calls() {
+        let code = r#"
+package app.api
+
+import app.db.Pool
+import app.db.{Row, Table}
+
+trait Service {
+  def find(id: Int): Option[User]
+}
+
+class UserStore(pool: Pool) extends Service {
+  val max = 10
+  private var cached = 0
+
+  def find(id: Int): Option[User] = {
+    pool.query("select 1")
+    helper(id)
+  }
+
+  private def helper(id: Int) = id
+}
+
+object UserStore {
+  def apply(): UserStore = new UserStore(null)
+}
+
+case class User(id: Int, name: String)
+type Id = Int
+"#;
+        let facts = extract_with_lang("src/main/scala/app/api/UserStore.scala", Lang::Scala, code);
+        assert_eq!(facts.language, Some(Lang::Scala));
+
+        assert_eq!(sym(&facts, "app.api").kind, SymbolKind::Module);
+        assert_eq!(sym(&facts, "Service").kind, SymbolKind::Trait);
+        assert_eq!(sym(&facts, "UserStore").kind, SymbolKind::Class);
+        assert_eq!(sym(&facts, "User").kind, SymbolKind::Class);
+        assert_eq!(sym(&facts, "Id").kind, SymbolKind::TypeAlias);
+        assert_eq!(sym(&facts, "max").kind, SymbolKind::Constant);
+        assert_eq!(sym(&facts, "cached").kind, SymbolKind::Variable);
+        assert_eq!(
+            sym(&facts, "find").parent.as_deref(),
+            Some("app.api.Service"),
+            "the package scopes the file's types"
+        );
+        assert!(!sym(&facts, "helper").exported);
+        assert!(sym(&facts, "max").exported);
+
+        let imports: Vec<(&str, Vec<&str>)> = facts
+            .imports
+            .iter()
+            .map(|i| {
+                (
+                    i.to_module.as_str(),
+                    i.names.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            imports,
+            vec![("app.db.Pool", vec![]), ("app.db", vec!["Row", "Table"]),]
+        );
+        assert!(has_call(&facts, "app.api.UserStore.find", "query"));
+        assert!(has_call(&facts, "app.api.UserStore.find", "helper"));
+    }
+
+    // ── Dart ──
+
+    #[test]
+    fn dart_classes_mixins_members_and_calls() {
+        let code = r#"
+import 'package:flutter/material.dart';
+import '../models/user.dart' as models;
+export 'src/api.dart';
+
+const int maxRetries = 3;
+
+abstract class Service {
+  Future<User> find(int id);
+}
+
+class UserStore extends ChangeNotifier implements Service {
+  final Map<int, User> _cache = {};
+  static const key = 'users';
+
+  UserStore(this._api);
+
+  @override
+  Future<User> find(int id) async {
+    final user = await _api.get(id);
+    _notify();
+    return user;
+  }
+
+  void _notify() {
+    notifyListeners();
+  }
+}
+
+mixin Loggable {
+  void log(String message) {}
+}
+
+enum Role { admin, guest }
+
+void main() {
+  UserStore(api).find(1);
+}
+"#;
+        let facts = extract_with_lang("lib/store/user_store.dart", Lang::Dart, code);
+        assert_eq!(facts.language, Some(Lang::Dart));
+
+        assert_eq!(sym(&facts, "Service").kind, SymbolKind::Class);
+        assert_eq!(sym(&facts, "UserStore").kind, SymbolKind::Class);
+        assert_eq!(sym(&facts, "Loggable").kind, SymbolKind::Trait);
+        assert_eq!(sym(&facts, "Role").kind, SymbolKind::Enum);
+        assert_eq!(sym(&facts, "find").kind, SymbolKind::Method);
+        assert_eq!(sym(&facts, "find").parent.as_deref(), Some("Service"));
+        assert_eq!(sym(&facts, "main").kind, SymbolKind::Function);
+
+        // A leading underscore is Dart's privacy marker.
+        assert!(sym(&facts, "find").exported);
+        assert!(!sym(&facts, "_notify").exported);
+        assert!(!sym(&facts, "_cache").exported);
+
+        let imports: Vec<&str> = facts.imports.iter().map(|i| i.to_module.as_str()).collect();
+        assert_eq!(
+            imports,
+            vec![
+                "package:flutter/material.dart",
+                "../models/user.dart",
+                "src/api.dart"
+            ]
+        );
+        assert!(has_call(&facts, "UserStore.find", "get"));
+        assert!(has_call(&facts, "UserStore._notify", "notifyListeners"));
+        assert!(has_call(&facts, "main", "find"));
+    }
+
+    // ── Elixir ──
+
+    #[test]
+    fn elixir_modules_functions_attributes_and_calls() {
+        let code = r#"
+defmodule App.Accounts do
+  alias App.Repo
+  import Ecto.Query
+  use GenServer
+
+  @max_users 100
+
+  def list_users(filter) do
+    Repo.all(filter)
+    helper(filter)
+  end
+
+  defp helper(value), do: value
+
+  defmacro guarded(value), do: value
+end
+
+defprotocol App.Serializer do
+  def serialize(value)
+end
+"#;
+        let facts = extract_with_lang("lib/app/accounts.ex", Lang::Elixir, code);
+        assert_eq!(facts.language, Some(Lang::Elixir));
+
+        assert_eq!(sym(&facts, "App.Accounts").kind, SymbolKind::Module);
+        assert_eq!(sym(&facts, "App.Serializer").kind, SymbolKind::Interface);
+        assert_eq!(sym(&facts, "list_users").kind, SymbolKind::Function);
+        assert_eq!(
+            sym(&facts, "list_users").parent.as_deref(),
+            Some("App.Accounts")
+        );
+        assert_eq!(sym(&facts, "guarded").kind, SymbolKind::Macro);
+        assert_eq!(sym(&facts, "max_users").kind, SymbolKind::Constant);
+
+        assert!(sym(&facts, "list_users").exported);
+        assert!(!sym(&facts, "helper").exported, "defp is private");
+
+        let imports: Vec<&str> = facts.imports.iter().map(|i| i.to_module.as_str()).collect();
+        assert_eq!(imports, vec!["App.Repo", "Ecto.Query", "GenServer"]);
+
+        assert!(has_call(&facts, "App.Accounts.list_users", "all"));
+        assert!(has_call(&facts, "App.Accounts.list_users", "helper"));
+        let all = facts
+            .call_edges
+            .iter()
+            .find(|e| e.callee == "all")
+            .expect("call to all");
+        assert_eq!(all.qualifier.as_deref(), Some("Repo"));
+    }
+
+    #[test]
+    fn phoenix_router_scopes() {
+        let code = r#"
+defmodule AppWeb.Router do
+  scope "/api", AppWeb do
+    scope "/v1" do
+      get "/users", UserController, :index
+      post "/users", UserController, :create
+    end
+  end
+
+  get "/health", HealthController, :show
+end
+"#;
+        let facts = extract_with_lang("lib/app_web/router.ex", Lang::Elixir, code);
+        let routes: Vec<(&str, &str, &str)> = facts
+            .routes
+            .iter()
+            .map(|r| (r.method.as_str(), r.path.as_str(), r.handler.as_str()))
+            .collect();
+        assert_eq!(
+            routes,
+            vec![
+                ("GET", "/api/v1/users", "UserController.index"),
+                ("POST", "/api/v1/users", "UserController.create"),
+                ("GET", "/health", "HealthController.show"),
+            ]
+        );
+    }
+
+    // ── Lua ──
+
+    #[test]
+    fn lua_functions_tables_requires_and_calls() {
+        let code = r#"
+local util = require('lib.util')
+local M = {}
+MAX_SIZE = 10
+
+function M.handler(request)
+  local wrapped = util.wrap(request)
+  helper(wrapped)
+  return M:method(wrapped)
+end
+
+function M:method(value)
+  return value
+end
+
+local function helper(value)
+  return value
+end
+
+return M
+"#;
+        let facts = extract_with_lang("lua/handler.lua", Lang::Lua, code);
+        assert_eq!(facts.language, Some(Lang::Lua));
+
+        assert_eq!(sym(&facts, "handler").kind, SymbolKind::Method);
+        assert_eq!(sym(&facts, "handler").parent.as_deref(), Some("M"));
+        assert_eq!(sym(&facts, "method").kind, SymbolKind::Method);
+        assert_eq!(sym(&facts, "helper").kind, SymbolKind::Function);
+        assert_eq!(sym(&facts, "MAX_SIZE").kind, SymbolKind::Constant);
+        assert!(
+            !sym(&facts, "helper").exported,
+            "a local function is file-local"
+        );
+        assert!(sym(&facts, "MAX_SIZE").exported, "a global is not local");
+
+        assert_eq!(
+            facts
+                .imports
+                .iter()
+                .map(|i| i.to_module.as_str())
+                .collect::<Vec<_>>(),
+            vec!["lib.util"]
+        );
+        assert!(has_call(&facts, "M.handler", "wrap"));
+        assert!(has_call(&facts, "M.handler", "helper"));
+        assert!(has_call(&facts, "M.handler", "method"));
+        let wrap = facts
+            .call_edges
+            .iter()
+            .find(|e| e.callee == "wrap")
+            .expect("call to wrap");
+        assert_eq!(wrap.qualifier.as_deref(), Some("util"));
+    }
+
+    #[test]
+    fn imports_resolve_for_the_newer_languages() {
+        let graph = graph_of(&[
+            // Kotlin and Scala name a namespace that mirrors directories.
+            ("src/api/Controller.kt", "import com.app.db.Pool\n"),
+            ("src/com/app/db/Pool.kt", "package com.app.db\nclass Pool\n"),
+            ("src/api/Store.scala", "import app.db.Table\n"),
+            ("src/app/db/Table.scala", "package app.db\nclass Table\n"),
+            // Dart: a package URI points into lib/, a relative one is relative.
+            (
+                "lib/store/user_store.dart",
+                "import 'package:app/models/user.dart';\nimport '../api/client.dart';\nimport 'dart:async';\n",
+            ),
+            ("lib/models/user.dart", "class User {}\n"),
+            ("lib/api/client.dart", "class Client {}\n"),
+            // Elixir modules are CamelCase, their files snake_case.
+            ("lib/app/accounts.ex", "defmodule App.Accounts do\n  alias App.Repo.UserQuery\nend\n"),
+            ("lib/app/repo/user_query.ex", "defmodule App.Repo.UserQuery do\nend\n"),
+            // Lua dots are path separators.
+            ("lua/handler.lua", "local util = require('lib.util')\n"),
+            ("lib/util.lua", "return {}\n"),
+        ]);
+        let resolver = Resolver::new(&graph);
+        let resolved = |file: &str| -> Vec<Option<String>> {
+            graph
+                .file(file)
+                .expect("indexed")
+                .facts
+                .imports
+                .iter()
+                .map(|i| resolver.resolve(i))
+                .collect()
+        };
+        assert_eq!(
+            resolved("src/api/Controller.kt"),
+            vec![Some("src/com/app/db/Pool.kt".to_string())]
+        );
+        assert_eq!(
+            resolved("src/api/Store.scala"),
+            vec![Some("src/app/db/Table.scala".to_string())]
+        );
+        assert_eq!(
+            resolved("lib/store/user_store.dart"),
+            vec![
+                Some("lib/models/user.dart".to_string()),
+                Some("lib/api/client.dart".to_string()),
+                None,
+            ],
+            "a dart: URI is part of the SDK"
+        );
+        assert_eq!(
+            resolved("lib/app/accounts.ex"),
+            vec![Some("lib/app/repo/user_query.ex".to_string())]
+        );
+        assert_eq!(
+            resolved("lua/handler.lua"),
+            vec![Some("lib/util.lua".to_string())]
         );
     }
 

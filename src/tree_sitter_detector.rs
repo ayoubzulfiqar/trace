@@ -25,6 +25,12 @@ pub enum Lang {
     CSharp,
     Ruby,
     Php,
+    Kotlin,
+    Swift,
+    Scala,
+    Dart,
+    Elixir,
+    Lua,
 }
 
 /// One row of the registry.
@@ -71,6 +77,18 @@ const SPECS: &[Spec] = &[
            sep: "#", grammar: || tree_sitter_ruby::LANGUAGE.into() },
     Spec { lang: Lang::Php, name: "PHP", exts: &["php", "phtml"], filenames: &[], sep: "::",
            grammar: || tree_sitter_php::LANGUAGE_PHP.into() },
+    Spec { lang: Lang::Kotlin, name: "Kotlin", exts: &["kt", "kts"], filenames: &[], sep: ".",
+           grammar: || tree_sitter_kotlin_ng::LANGUAGE.into() },
+    Spec { lang: Lang::Swift, name: "Swift", exts: &["swift"], filenames: &[], sep: ".",
+           grammar: || tree_sitter_swift::LANGUAGE.into() },
+    Spec { lang: Lang::Scala, name: "Scala", exts: &["scala", "sc"], filenames: &[], sep: ".",
+           grammar: || tree_sitter_scala::LANGUAGE.into() },
+    Spec { lang: Lang::Dart, name: "Dart", exts: &["dart"], filenames: &[], sep: ".",
+           grammar: || tree_sitter_dart::LANGUAGE.into() },
+    Spec { lang: Lang::Elixir, name: "Elixir", exts: &["ex", "exs"], filenames: &[], sep: ".",
+           grammar: || tree_sitter_elixir::LANGUAGE.into() },
+    Spec { lang: Lang::Lua, name: "Lua", exts: &["lua"], filenames: &[], sep: ".",
+           grammar: || tree_sitter_lua::LANGUAGE.into() },
 ];
 
 /// Every supported language, in display order.
@@ -87,6 +105,12 @@ pub const ALL: &[Lang] = &[
     Lang::CSharp,
     Lang::Ruby,
     Lang::Php,
+    Lang::Kotlin,
+    Lang::Swift,
+    Lang::Scala,
+    Lang::Dart,
+    Lang::Elixir,
+    Lang::Lua,
 ];
 
 impl Lang {
@@ -193,6 +217,16 @@ mod tests {
         assert_eq!(Lang::from_ext("h"), Some(Lang::Cpp));
         assert_eq!(Lang::from_ext("hpp"), Some(Lang::Cpp));
         assert_eq!(Lang::from_ext("cs"), Some(Lang::CSharp));
+        assert_eq!(Lang::from_ext("rb"), Some(Lang::Ruby));
+        assert_eq!(Lang::from_ext("php"), Some(Lang::Php));
+        assert_eq!(Lang::from_ext("kt"), Some(Lang::Kotlin));
+        assert_eq!(Lang::from_ext("kts"), Some(Lang::Kotlin));
+        assert_eq!(Lang::from_ext("swift"), Some(Lang::Swift));
+        assert_eq!(Lang::from_ext("scala"), Some(Lang::Scala));
+        assert_eq!(Lang::from_ext("dart"), Some(Lang::Dart));
+        assert_eq!(Lang::from_ext("ex"), Some(Lang::Elixir));
+        assert_eq!(Lang::from_ext("exs"), Some(Lang::Elixir));
+        assert_eq!(Lang::from_ext("lua"), Some(Lang::Lua));
     }
 
     #[test]
