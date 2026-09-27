@@ -315,7 +315,7 @@ impl FileFacts {
 
 /// Bump when extractor semantics change: every cached extraction with an
 /// older version is re-parsed on the next refresh.
-pub const STRUCTURAL_EXTRACTOR_VERSION: u32 = 4;
+pub const STRUCTURAL_EXTRACTOR_VERSION: u32 = 5;
 
 /// Max file size to parse (2 MB). Bigger files are almost always generated.
 pub const MAX_FILE_BYTES: u64 = 2_000_000;
@@ -1447,14 +1447,17 @@ impl<'a> Extractor<'a> {
                 }
             }
             _ => {
-                if exported && self.at_top_level() {
+                // A module-level binding is part of the file's structure
+                // whether or not it is exported — `const router =
+                // express.Router()` is exactly what someone searches for.
+                if self.at_top_level() {
                     let kind = if flags & CONST_DECL != 0 {
                         SymbolKind::Constant
                     } else {
                         SymbolKind::Variable
                     };
                     let end = value.map(|v| v.start_byte());
-                    self.push_symbol(decl, name_node, name, kind, true, end);
+                    self.push_symbol(decl, name_node, name, kind, exported, end);
                 }
                 if let Some(value) = value {
                     q.visit(value);
@@ -1716,19 +1719,20 @@ impl<'a> Extractor<'a> {
                     }
                 }
             }
-            "assignment" if self.at_top_level() && self.scopes.is_empty() => {
+            // Module-level bindings and class attributes are declarations;
+            // assignments inside a function body are locals, which
+            // `at_top_level` excludes.
+            "assignment" if self.at_top_level() => {
                 if let Some(left) = node.child_by_field_name("left") {
                     let name = self.text(left);
-                    if left.kind() == "identifier" && is_upper_snake(name) {
+                    if left.kind() == "identifier" {
+                        let kind = if is_upper_snake(name) {
+                            SymbolKind::Constant
+                        } else {
+                            SymbolKind::Variable
+                        };
                         let end = node.child_by_field_name("right").map(|r| r.start_byte());
-                        self.push_symbol(
-                            node,
-                            left,
-                            name,
-                            SymbolKind::Constant,
-                            python_exported(name),
-                            end,
-                        );
+                        self.push_symbol(node, left, name, kind, python_exported(name), end);
                     }
                 }
                 q.children(node);
@@ -8653,6 +8657,91 @@ int app::db::Pool::query(const std::string& sql) {
                 None,
             ],
             "a system header resolves to nothing"
+        );
+    }
+
+    // ── Consistency across languages ──
+
+    #[test]
+    fn module_level_bindings_are_symbols_in_every_language() {
+        // A binding at the top of a file is part of its structure, whether or
+        // not it is exported and whatever case it is written in.
+        let ts = extract_with_lang(
+            "src/controllers/users.ts",
+            Lang::TypeScript,
+            "import express from \"express\";\nconst fs = require('fs');\nconst router = express.Router();\nexport const MAX_PAGE = 50;\nlet counter = 0;\nexport function handler() { const local = 1; return local; }\n",
+        );
+        let bindings: Vec<(&str, SymbolKind, bool)> = ts
+            .symbols
+            .iter()
+            .map(|s| (s.name.as_str(), s.kind, s.exported))
+            .collect();
+        assert_eq!(
+            bindings,
+            vec![
+                ("router", SymbolKind::Constant, false),
+                ("MAX_PAGE", SymbolKind::Constant, true),
+                ("counter", SymbolKind::Variable, false),
+                ("handler", SymbolKind::Function, true),
+            ],
+            "a require is an import, not a variable; a local stays local"
+        );
+
+        let python = extract_with_lang(
+            "app/config.py",
+            Lang::Python,
+            "import os\n\nMAX_RETRIES = 3\ndebug = False\n_private = 1\n\nclass Settings:\n    timeout = 30\n\n    def load(self):\n        cached = 1\n        return cached\n",
+        );
+        let bindings: Vec<(&str, SymbolKind, Option<&str>, bool)> = python
+            .symbols
+            .iter()
+            .map(|s| (s.name.as_str(), s.kind, s.parent.as_deref(), s.exported))
+            .collect();
+        assert_eq!(
+            bindings,
+            vec![
+                ("MAX_RETRIES", SymbolKind::Constant, None, true),
+                ("debug", SymbolKind::Variable, None, true),
+                ("_private", SymbolKind::Variable, None, false),
+                ("Settings", SymbolKind::Class, None, true),
+                ("timeout", SymbolKind::Variable, Some("Settings"), true),
+                ("load", SymbolKind::Method, Some("Settings"), true),
+            ],
+            "class attributes belong to the class; locals are not declarations"
+        );
+
+        // Go and Rust already did this; keep them in the comparison so the
+        // languages cannot drift apart again.
+        let go = extract_with_lang(
+            "main.go",
+            Lang::Go,
+            "package main\n\nconst Version = \"1\"\nvar counter int\n\nfunc main() {}\n",
+        );
+        assert_eq!(
+            go.symbols
+                .iter()
+                .map(|s| (s.name.as_str(), s.kind))
+                .collect::<Vec<_>>(),
+            vec![
+                ("Version", SymbolKind::Constant),
+                ("counter", SymbolKind::Variable),
+                ("main", SymbolKind::Function),
+            ]
+        );
+        let rust = extract_with_lang(
+            "src/lib.rs",
+            Lang::Rust,
+            "pub const LIMIT: usize = 10;\nstatic NAME: &str = \"x\";\n",
+        );
+        assert_eq!(
+            rust.symbols
+                .iter()
+                .map(|s| (s.name.as_str(), s.kind, s.exported))
+                .collect::<Vec<_>>(),
+            vec![
+                ("LIMIT", SymbolKind::Constant, true),
+                ("NAME", SymbolKind::Constant, false),
+            ]
         );
     }
 
