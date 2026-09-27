@@ -1,6 +1,10 @@
 //! Language registry — the single source of truth mapping file extensions to
 //! tree-sitter grammars. The scanner, the extractors, and the MCP tools all
 //! consult this table, so "supported" means exactly one thing everywhere.
+//!
+//! Adding a language is one [`Spec`] row plus a visitor in
+//! [`crate::structural`]; everything else (scanning, stats, tool errors,
+//! completions) follows from the table.
 
 use serde::{Deserialize, Serialize};
 use tree_sitter::Language;
@@ -18,6 +22,37 @@ pub enum Lang {
     Java,
 }
 
+/// One row of the registry.
+struct Spec {
+    lang: Lang,
+    /// Human-readable name, also the key in index statistics.
+    name: &'static str,
+    /// Extensions, lowercase and without the dot.
+    exts: &'static [&'static str],
+    /// Separator between a container and its member in qualified names.
+    sep: &'static str,
+    grammar: fn() -> Language,
+}
+
+/// The registry. Order is display order.
+#[rustfmt::skip]
+const SPECS: &[Spec] = &[
+    Spec { lang: Lang::Rust, name: "Rust", exts: &["rs"], sep: "::",
+           grammar: || tree_sitter_rust::LANGUAGE.into() },
+    Spec { lang: Lang::Python, name: "Python", exts: &["py", "pyi"], sep: ".",
+           grammar: || tree_sitter_python::LANGUAGE.into() },
+    Spec { lang: Lang::TypeScript, name: "TypeScript", exts: &["ts", "mts", "cts"], sep: ".",
+           grammar: || tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into() },
+    Spec { lang: Lang::Tsx, name: "TSX", exts: &["tsx"], sep: ".",
+           grammar: || tree_sitter_typescript::LANGUAGE_TSX.into() },
+    Spec { lang: Lang::JavaScript, name: "JavaScript", exts: &["js", "jsx", "mjs", "cjs"], sep: ".",
+           grammar: || tree_sitter_javascript::LANGUAGE.into() },
+    Spec { lang: Lang::Go, name: "Go", exts: &["go"], sep: ".",
+           grammar: || tree_sitter_go::LANGUAGE.into() },
+    Spec { lang: Lang::Java, name: "Java", exts: &["java"], sep: ".",
+           grammar: || tree_sitter_java::LANGUAGE.into() },
+];
+
 /// Every supported language, in display order.
 pub const ALL: &[Lang] = &[
     Lang::Rust,
@@ -30,12 +65,21 @@ pub const ALL: &[Lang] = &[
 ];
 
 impl Lang {
+    fn spec(self) -> &'static Spec {
+        // The table is tiny and `spec_table_covers_every_language` proves the
+        // lookup never fails.
+        SPECS
+            .iter()
+            .find(|s| s.lang == self)
+            .expect("every Lang has a registry row")
+    }
+
     /// Map a file extension (case-insensitive, without the dot) to a language.
     pub fn from_ext(ext: &str) -> Option<Lang> {
-        let ext = ext.to_ascii_lowercase();
-        ALL.iter()
-            .copied()
-            .find(|lang| lang.extensions().contains(&ext.as_str()))
+        SPECS
+            .iter()
+            .find(|s| s.exts.iter().any(|e| e.eq_ignore_ascii_case(ext)))
+            .map(|s| s.lang)
     }
 
     /// Map a path (relative or absolute) to a language by its extension.
@@ -47,50 +91,24 @@ impl Lang {
 
     /// File extensions handled by this language.
     pub fn extensions(self) -> &'static [&'static str] {
-        match self {
-            Lang::Rust => &["rs"],
-            Lang::Python => &["py", "pyi"],
-            Lang::TypeScript => &["ts", "mts", "cts"],
-            Lang::Tsx => &["tsx"],
-            Lang::JavaScript => &["js", "jsx", "mjs", "cjs"],
-            Lang::Go => &["go"],
-            Lang::Java => &["java"],
-        }
+        self.spec().exts
     }
 
     /// Human-readable language name.
     pub fn name(self) -> &'static str {
-        match self {
-            Lang::Rust => "Rust",
-            Lang::Python => "Python",
-            Lang::TypeScript => "TypeScript",
-            Lang::Tsx => "TSX",
-            Lang::JavaScript => "JavaScript",
-            Lang::Go => "Go",
-            Lang::Java => "Java",
-        }
+        self.spec().name
     }
 
     /// The tree-sitter grammar for this language.
     pub fn grammar(self) -> Language {
-        match self {
-            Lang::Rust => tree_sitter_rust::LANGUAGE.into(),
-            Lang::Python => tree_sitter_python::LANGUAGE.into(),
-            Lang::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-            Lang::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
-            Lang::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
-            Lang::Go => tree_sitter_go::LANGUAGE.into(),
-            Lang::Java => tree_sitter_java::LANGUAGE.into(),
-        }
+        (self.spec().grammar)()
     }
 
     /// Separator used when qualifying a member with its container
-    /// (`Type::method` in Rust, `Class.method` elsewhere).
+    /// (`Type::method` in Rust, `Class.method` elsewhere). Queries accept
+    /// either — see [`crate::structural::normalize_qualified`].
     pub fn scope_separator(self) -> &'static str {
-        match self {
-            Lang::Rust => "::",
-            _ => ".",
-        }
+        self.spec().sep
     }
 
     /// Is this one of the ECMAScript dialects?
@@ -112,8 +130,7 @@ pub fn is_supported_ext(ext: &str) -> bool {
 
 /// Every supported extension, flattened.
 pub fn supported_extensions() -> impl Iterator<Item = &'static str> {
-    ALL.iter()
-        .flat_map(|lang| lang.extensions().iter().copied())
+    SPECS.iter().flat_map(|s| s.exts.iter().copied())
 }
 
 #[cfg(test)]
@@ -136,6 +153,7 @@ mod tests {
     fn extension_match_is_case_insensitive() {
         assert_eq!(Lang::from_ext("RS"), Some(Lang::Rust));
         assert_eq!(Lang::from_path("src/App.TSX"), Some(Lang::Tsx));
+        assert_eq!(Lang::from_path("Main.Java"), Some(Lang::Java));
     }
 
     #[test]
@@ -162,9 +180,24 @@ mod tests {
     }
 
     #[test]
+    fn spec_table_covers_every_language() {
+        assert_eq!(SPECS.len(), ALL.len(), "SPECS and ALL disagree");
+        for lang in ALL {
+            assert_eq!(
+                SPECS.iter().filter(|s| s.lang == *lang).count(),
+                1,
+                "{lang} must have exactly one registry row"
+            );
+            assert!(!lang.name().is_empty());
+            assert!(!lang.extensions().is_empty(), "{lang} claims no extensions");
+        }
+    }
+
+    #[test]
     fn extensions_are_unique_across_languages() {
         let mut seen = std::collections::HashSet::new();
         for ext in supported_extensions() {
+            assert_eq!(ext, ext.to_ascii_lowercase(), "{ext} must be lowercase");
             assert!(seen.insert(ext), "extension {ext} claimed twice");
         }
     }
