@@ -592,6 +592,7 @@ impl<'a> Extractor<'a> {
                         Lang::Java => self.visit_java(node, &mut q),
                         Lang::C | Lang::Cpp => self.visit_c(node, &mut q),
                         Lang::CSharp => self.visit_cs(node, &mut q),
+                        Lang::Ruby => self.visit_ruby(node, &mut q),
                     }
                     stack.extend(scheduled.drain(..).rev());
                 }
@@ -1974,6 +1975,167 @@ impl<'a> Extractor<'a> {
         Some(self.text(ty).to_string())
     }
 
+    // ── Ruby ───────────────────────────────────────────────────────────────
+
+    fn visit_ruby<'t>(&mut self, node: Node<'t>, q: &mut Queue<'_, 't>) {
+        match node.kind() {
+            "module" | "class" | "singleton_class" => {
+                let name = match node.child_by_field_name("name") {
+                    Some(name_node) => compact_expr(self.text(name_node)),
+                    // `class << self` reopens the current type.
+                    None => {
+                        q.children(node);
+                        return;
+                    }
+                };
+                let Some(name_node) = node.child_by_field_name("name") else {
+                    return;
+                };
+                let kind = if node.kind() == "module" {
+                    SymbolKind::Module
+                } else {
+                    SymbolKind::Class
+                };
+                let end = node
+                    .child_by_field_name("superclass")
+                    .map(|s| s.end_byte())
+                    .or(Some(name_node.end_byte()));
+                self.push_symbol(node, name_node, &name, kind, true, end);
+                let scope_kind = if node.kind() == "module" {
+                    ScopeKind::Module
+                } else {
+                    ScopeKind::Type
+                };
+                self.push_scope(&name, scope_kind, Container::Plain, true);
+                q.body_of(node);
+                q.pop_scope();
+            }
+            "method" | "singleton_method" => {
+                let Some(name_node) = node.child_by_field_name("name") else {
+                    return;
+                };
+                let name = self.text(name_node);
+                let kind = if self.in_type_scope() || node.kind() == "singleton_method" {
+                    SymbolKind::Method
+                } else {
+                    SymbolKind::Function
+                };
+                let end = node
+                    .child_by_field_name("parameters")
+                    .map(|p| p.end_byte())
+                    .or(Some(name_node.end_byte()));
+                self.push_symbol(node, name_node, name, kind, self.ruby_is_public(node), end);
+                let caller = self.caller_name(name);
+                self.enter_callable(caller, q, |q| q.body_of(node));
+            }
+            // `MAX = 10` at class or module level.
+            "assignment" => {
+                if let Some(left) = node.child_by_field_name("left") {
+                    if left.kind() == "constant" && self.at_top_level() {
+                        let name = self.text(left);
+                        let end = node.child_by_field_name("right").map(|r| r.start_byte());
+                        self.push_symbol(node, left, name, SymbolKind::Constant, true, end);
+                    }
+                }
+                q.children(node);
+            }
+            "call" => {
+                let Some(method_node) = node.child_by_field_name("method") else {
+                    q.children(node);
+                    return;
+                };
+                let method = self.text(method_node);
+                match method {
+                    "require" | "require_relative" | "load" | "autoload" => {
+                        if let Some(module) = self.ruby_first_string(node) {
+                            self.push_import(node, &module, Vec::new());
+                        }
+                    }
+                    // `attr_accessor :name` declares readers and writers.
+                    "attr_accessor" | "attr_reader" | "attr_writer" => {
+                        for name in self.ruby_symbol_args(node) {
+                            self.push_symbol(
+                                node,
+                                method_node,
+                                &name,
+                                SymbolKind::Variable,
+                                true,
+                                Some(node.end_byte()),
+                            );
+                        }
+                    }
+                    // `include Comparable` / `extend Forwardable` are mixins:
+                    // dependency edges a rule can see.
+                    "include" | "extend" | "prepend" => {
+                        let mut cursor = node.walk();
+                        let constants: Vec<String> = node
+                            .child_by_field_name("arguments")
+                            .into_iter()
+                            .flat_map(|args| {
+                                args.named_children(&mut cursor)
+                                    .filter(|a| matches!(a.kind(), "constant" | "scope_resolution"))
+                                    .map(|a| compact_expr(self.text(a)))
+                                    .collect::<Vec<_>>()
+                            })
+                            .collect();
+                        for module in constants {
+                            self.push_import(node, &module, Vec::new());
+                        }
+                    }
+                    _ => {}
+                }
+                let receiver = self.field_text(node, "receiver").map(compact_expr);
+                self.push_call(node, method, receiver.as_deref());
+                q.children(node);
+            }
+            "comment" | "string" | "heredoc_body" | "regex" => {}
+            _ => q.children(node),
+        }
+    }
+
+    /// The first string argument of a call, unquoted.
+    fn ruby_first_string(&self, call: Node) -> Option<String> {
+        let args = call.child_by_field_name("arguments")?;
+        let mut cursor = args.walk();
+        let first = args
+            .named_children(&mut cursor)
+            .find(|a| a.kind() == "string")?;
+        Some(string_literal_value(self.text(first)))
+    }
+
+    /// `attr_accessor :a, :b` → ["a", "b"].
+    fn ruby_symbol_args(&self, call: Node) -> Vec<String> {
+        let Some(args) = call.child_by_field_name("arguments") else {
+            return Vec::new();
+        };
+        let mut cursor = args.walk();
+        args.named_children(&mut cursor)
+            .filter_map(|arg| match arg.kind() {
+                "simple_symbol" => Some(self.text(arg).trim_start_matches(':').to_string()),
+                "string" => Some(string_literal_value(self.text(arg))),
+                _ => None,
+            })
+            .filter(|name| !name.is_empty())
+            .collect()
+    }
+
+    /// A bare `private` or `protected` switches the default visibility for the
+    /// methods that follow it in the body.
+    fn ruby_is_public(&self, node: Node) -> bool {
+        let mut sibling = node.prev_named_sibling();
+        while let Some(current) = sibling {
+            if matches!(current.kind(), "identifier" | "call") {
+                match self.text(current) {
+                    "private" | "protected" => return false,
+                    "public" => return true,
+                    _ => {}
+                }
+            }
+            sibling = current.prev_named_sibling();
+        }
+        true
+    }
+
     // ── C# ─────────────────────────────────────────────────────────────────
 
     fn visit_cs<'t>(&mut self, node: Node<'t>, q: &mut Queue<'_, 't>) {
@@ -3204,6 +3366,7 @@ fn extract_routes(lang: Lang, rel: &Arc<str>, text: &str, routes: &mut Vec<Route
         Lang::TypeScript | Lang::Tsx | Lang::JavaScript => es_routes(rel, text, routes, &lines),
         Lang::Python => python_routes(rel, text, routes, &lines),
         Lang::Go => go_routes(rel, text, routes, &lines),
+        Lang::Ruby => ruby_routes(rel, text, routes, &lines),
         // Java and C# routes come from attributes during the AST walk; C and
         // C++ have no dominant framework convention to key on.
         Lang::Java | Lang::CSharp | Lang::C | Lang::Cpp => {}
@@ -3518,6 +3681,167 @@ fn go_routes(rel: &Arc<str>, text: &str, routes: &mut Vec<Route>, lines: &LazyLi
             &cap[2],
             &handler,
             lines.line(whole.start()),
+        );
+    }
+}
+
+/// Drop a trailing line comment, ignoring a marker inside a quoted string —
+/// `to: "users#index"` is a handler, not a comment.
+fn strip_line_comment(line: &str, marker: u8) -> &str {
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        match quote {
+            Some(open) => {
+                if byte == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if byte == open {
+                    quote = None;
+                }
+            }
+            None => {
+                if byte == b'\'' || byte == b'"' {
+                    quote = Some(byte);
+                } else if byte == marker {
+                    return &line[..i];
+                }
+            }
+        }
+        i += 1;
+    }
+    line
+}
+
+/// Rails and Sinatra: `get "/users", to: "users#index"`, `resources :orders`,
+/// and the `namespace`/`scope` blocks that prefix them.
+fn ruby_routes(rel: &Arc<str>, text: &str, routes: &mut Vec<Route>, lines: &LazyLines) {
+    const VERBS: &[&str] = &["get", "post", "put", "patch", "delete", "head", "options"];
+    // Block nesting, so a route inside `namespace :api do` carries its prefix.
+    let mut depth = 0usize;
+    let mut prefixes: Vec<(usize, String)> = Vec::new();
+    for line in text.lines() {
+        let offset = line.as_ptr() as usize - text.as_ptr() as usize;
+        let code = strip_line_comment(line, b'#').trim();
+        let trimmed = line.trim();
+        if trimmed == "end" || trimmed.starts_with("end ") {
+            depth = depth.saturating_sub(1);
+            prefixes.retain(|(at, _)| *at < depth);
+            continue;
+        }
+        let opens_block = code.ends_with(" do") || code.ends_with("do") && code.len() == 2;
+        if let Some(rest) = code
+            .strip_prefix("namespace ")
+            .or_else(|| code.strip_prefix("scope "))
+        {
+            if opens_block {
+                let segment = rest
+                    .split([',', ' '])
+                    .find(|s| !s.is_empty())
+                    .unwrap_or("")
+                    .trim_matches(|c| c == '\'' || c == '"' || c == ':');
+                if !segment.is_empty() {
+                    prefixes.push((depth, segment.to_string()));
+                }
+                depth += 1;
+                continue;
+            }
+        }
+        let prefix = prefixes
+            .iter()
+            .fold(String::new(), |acc, (_, p)| join_route(&acc, p));
+
+        // `resources :orders` expands to the seven conventional routes.
+        if let Some(rest) = code
+            .strip_prefix("resources ")
+            .or(code.strip_prefix("resource "))
+        {
+            let name = rest
+                .split([',', ' '])
+                .find(|s| !s.is_empty())
+                .unwrap_or("")
+                .trim_matches(|c: char| c == ':' || c == '\'' || c == '"');
+            if !name.is_empty() {
+                let base = join_route(&prefix, name);
+                for (verb, path, action) in [
+                    ("GET", base.clone(), "index"),
+                    ("POST", base.clone(), "create"),
+                    ("GET", format!("{base}/new"), "new"),
+                    ("GET", format!("{base}/:id"), "show"),
+                    ("GET", format!("{base}/:id/edit"), "edit"),
+                    ("PATCH", format!("{base}/:id"), "update"),
+                    ("DELETE", format!("{base}/:id"), "destroy"),
+                ] {
+                    push_route(
+                        routes,
+                        rel,
+                        verb,
+                        &path,
+                        &format!("{name}#{action}"),
+                        lines.line(offset),
+                    );
+                }
+            }
+            if opens_block {
+                depth += 1;
+            }
+            continue;
+        }
+        if code.starts_with("root ") {
+            let handler = code.split(['\'', '"']).nth(1).unwrap_or_default();
+            push_route(
+                routes,
+                rel,
+                "GET",
+                &join_route(&prefix, "/"),
+                handler,
+                lines.line(offset),
+            );
+            continue;
+        }
+        let Some((verb, rest)) = code.split_once(char::is_whitespace) else {
+            if opens_block {
+                depth += 1;
+            }
+            continue;
+        };
+        if opens_block {
+            depth += 1;
+        }
+        let verb_lower = verb.trim_end_matches('(').to_ascii_lowercase();
+        if !VERBS.contains(&verb_lower.as_str()) {
+            continue;
+        }
+        let rest = rest.trim().trim_start_matches('(');
+        let Some(path) = rest
+            .strip_prefix('\'')
+            .and_then(|r| r.split('\'').next())
+            .or_else(|| rest.strip_prefix('"').and_then(|r| r.split('"').next()))
+        else {
+            continue;
+        };
+        // `to: "users#index"`, `=> "users#create"`, or a block body.
+        let handler = rest
+            .split_once("to:")
+            .map(|(_, h)| h)
+            .or_else(|| rest.split_once("=>").map(|(_, h)| h))
+            .and_then(|h| {
+                let h = h.trim();
+                h.strip_prefix('\'')
+                    .and_then(|r| r.split('\'').next())
+                    .or_else(|| h.strip_prefix('"').and_then(|r| r.split('"').next()))
+            })
+            .unwrap_or("");
+        push_route(
+            routes,
+            rel,
+            &verb_lower.to_uppercase(),
+            &join_route(&prefix, path),
+            handler,
+            lines.line(offset),
         );
     }
 }
@@ -4500,6 +4824,7 @@ impl<'g> Resolver<'g> {
             Lang::Java => self.resolve_java(&imp.to_module),
             Lang::C | Lang::Cpp => self.resolve_c(&imp.from_file, &imp.to_module),
             Lang::CSharp => self.resolve_dotted(&imp.to_module, &["cs"]),
+            Lang::Ruby => self.resolve_ruby(&imp.from_file, &imp.to_module),
         }
     }
 
@@ -4709,6 +5034,30 @@ impl<'g> Resolver<'g> {
             }
         }
         None
+    }
+
+    /// `require_relative "../lib/util"` resolves against the requiring file;
+    /// `require "app/models/user"` against the load paths a project uses.
+    fn resolve_ruby(&self, from: &str, spec: &str) -> Option<String> {
+        if spec.is_empty() {
+            return None;
+        }
+        let spec = spec.trim_end_matches(".rb");
+        let relative = resolve_relative(parent_dir(from), spec);
+        let bases = relative.into_iter().chain([
+            spec.to_string(),
+            format!("lib/{spec}"),
+            format!("app/{spec}"),
+            format!("app/models/{spec}"),
+            format!("test/{spec}"),
+            format!("spec/{spec}"),
+        ]);
+        self.first_existing(bases.flat_map(|base| {
+            [
+                format!("{base}.rb"),
+                format!("{base}/{}.rb", base.rsplit('/').next().unwrap_or(&base)),
+            ]
+        }))
     }
 
     /// `#include "a/b.h"`: relative to the including file first, then the
@@ -5190,6 +5539,166 @@ public class Svc {
         assert_eq!(route("GET", "/api/users/{id}").unwrap().handler, "Svc.get");
         assert!(route("POST", "/api/users").is_some());
         assert!(route("PUT", "/api/legacy").is_some());
+    }
+
+    // ── Ruby ──
+
+    #[test]
+    fn ruby_modules_classes_methods_and_visibility() {
+        let code = r#"
+require 'json'
+require_relative '../lib/util'
+
+module Api
+  class UsersController < ApplicationController
+    include Loggable
+    MAX_PAGE = 50
+    attr_accessor :name, :email
+
+    def index
+      @users = User.all
+      render json: @users
+    end
+
+    def self.build(config)
+      new(config)
+    end
+
+    private
+
+    def audit
+      Logger.log('audited')
+    end
+  end
+end
+"#;
+        let facts = extract_with_lang("app/controllers/users_controller.rb", Lang::Ruby, code);
+        assert_eq!(facts.language, Some(Lang::Ruby));
+
+        assert_eq!(sym(&facts, "Api").kind, SymbolKind::Module);
+        assert_eq!(sym(&facts, "UsersController").kind, SymbolKind::Class);
+        assert_eq!(
+            sym(&facts, "UsersController").parent.as_deref(),
+            Some("Api")
+        );
+        assert_eq!(sym(&facts, "MAX_PAGE").kind, SymbolKind::Constant);
+        assert_eq!(sym(&facts, "index").kind, SymbolKind::Method);
+        assert_eq!(
+            sym(&facts, "index").parent.as_deref(),
+            Some("Api#UsersController"),
+            "Ruby qualifies members with #"
+        );
+        assert_eq!(sym(&facts, "build").kind, SymbolKind::Method);
+        assert_eq!(sym(&facts, "name").kind, SymbolKind::Variable);
+        assert_eq!(sym(&facts, "email").kind, SymbolKind::Variable);
+
+        assert!(sym(&facts, "index").exported);
+        assert!(
+            !sym(&facts, "audit").exported,
+            "a bare `private` switches visibility for the methods after it"
+        );
+
+        let modules: Vec<&str> = facts.imports.iter().map(|i| i.to_module.as_str()).collect();
+        assert_eq!(modules, vec!["json", "../lib/util", "Loggable"]);
+
+        assert!(has_call(&facts, "Api#UsersController#index", "all"));
+        assert!(has_call(&facts, "Api#UsersController#index", "render"));
+        assert!(has_call(&facts, "Api#UsersController#audit", "log"));
+        let all = facts
+            .call_edges
+            .iter()
+            .find(|e| e.callee == "all")
+            .expect("call to all");
+        assert_eq!(all.qualifier.as_deref(), Some("User"));
+    }
+
+    #[test]
+    fn rails_routes_with_namespaces_and_resources() {
+        let code = r#"
+Rails.application.routes.draw do
+  root 'home#index'
+  get '/health', to: 'system#health'
+  post '/login' => 'sessions#create'
+
+  namespace :api do
+    scope '/v1' do
+      get '/users', to: 'users#index'
+      resources :orders
+    end
+  end
+
+  delete '/logout', to: 'sessions#destroy'
+end
+"#;
+        let facts = extract_with_lang("config/routes.rb", Lang::Ruby, code);
+        let routes: Vec<(&str, &str, &str)> = facts
+            .routes
+            .iter()
+            .map(|r| (r.method.as_str(), r.path.as_str(), r.handler.as_str()))
+            .collect();
+        assert_eq!(
+            routes,
+            vec![
+                ("GET", "/", "home#index"),
+                ("GET", "/health", "system#health"),
+                ("POST", "/login", "sessions#create"),
+                ("GET", "/api/v1/users", "users#index"),
+                ("GET", "/api/v1/orders", "orders#index"),
+                ("POST", "/api/v1/orders", "orders#create"),
+                ("GET", "/api/v1/orders/new", "orders#new"),
+                ("GET", "/api/v1/orders/:id", "orders#show"),
+                ("GET", "/api/v1/orders/:id/edit", "orders#edit"),
+                ("PATCH", "/api/v1/orders/:id", "orders#update"),
+                ("DELETE", "/api/v1/orders/:id", "orders#destroy"),
+                ("DELETE", "/logout", "sessions#destroy"),
+            ],
+            "a nested block prefixes its routes, and the namespace closes with `end`"
+        );
+    }
+
+    #[test]
+    fn sinatra_style_blocks_are_routes_too() {
+        let facts = extract_with_lang(
+            "app.rb",
+            Lang::Ruby,
+            "get '/ping' do\n  'pong'\nend\n\npost \"/echo\" do\n  params[:body]\nend\n",
+        );
+        let routes: Vec<(&str, &str)> = facts
+            .routes
+            .iter()
+            .map(|r| (r.method.as_str(), r.path.as_str()))
+            .collect();
+        assert_eq!(routes, vec![("GET", "/ping"), ("POST", "/echo")]);
+    }
+
+    #[test]
+    fn ruby_requires_resolve_to_repository_files() {
+        let graph = graph_of(&[
+            (
+                "app/models/user.rb",
+                "require_relative '../../lib/util'\nrequire 'app/models/order'\nrequire 'json'\n",
+            ),
+            ("lib/util.rb", "module Util\nend\n"),
+            ("app/models/order.rb", "class Order\nend\n"),
+        ]);
+        let resolver = Resolver::new(&graph);
+        let resolved: Vec<Option<String>> = graph
+            .file("app/models/user.rb")
+            .expect("indexed")
+            .facts
+            .imports
+            .iter()
+            .map(|i| resolver.resolve(i))
+            .collect();
+        assert_eq!(
+            resolved,
+            vec![
+                Some("lib/util.rb".to_string()),
+                Some("app/models/order.rb".to_string()),
+                None,
+            ],
+            "a gem resolves to nothing"
+        );
     }
 
     // ── C# ──

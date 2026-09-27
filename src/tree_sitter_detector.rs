@@ -23,6 +23,7 @@ pub enum Lang {
     C,
     Cpp,
     CSharp,
+    Ruby,
 }
 
 /// One row of the registry.
@@ -32,6 +33,8 @@ struct Spec {
     name: &'static str,
     /// Extensions, lowercase and without the dot.
     exts: &'static [&'static str],
+    /// Whole file names that imply this language whatever their extension.
+    filenames: &'static [&'static str],
     /// Separator between a container and its member in qualified names.
     sep: &'static str,
     grammar: fn() -> Language,
@@ -40,28 +43,31 @@ struct Spec {
 /// The registry. Order is display order.
 #[rustfmt::skip]
 const SPECS: &[Spec] = &[
-    Spec { lang: Lang::Rust, name: "Rust", exts: &["rs"], sep: "::",
+    Spec { lang: Lang::Rust, name: "Rust", exts: &["rs"], filenames: &[], sep: "::",
            grammar: || tree_sitter_rust::LANGUAGE.into() },
-    Spec { lang: Lang::Python, name: "Python", exts: &["py", "pyi"], sep: ".",
+    Spec { lang: Lang::Python, name: "Python", exts: &["py", "pyi"], filenames: &[], sep: ".",
            grammar: || tree_sitter_python::LANGUAGE.into() },
-    Spec { lang: Lang::TypeScript, name: "TypeScript", exts: &["ts", "mts", "cts"], sep: ".",
+    Spec { lang: Lang::TypeScript, name: "TypeScript", exts: &["ts", "mts", "cts"], filenames: &[], sep: ".",
            grammar: || tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into() },
-    Spec { lang: Lang::Tsx, name: "TSX", exts: &["tsx"], sep: ".",
+    Spec { lang: Lang::Tsx, name: "TSX", exts: &["tsx"], filenames: &[], sep: ".",
            grammar: || tree_sitter_typescript::LANGUAGE_TSX.into() },
-    Spec { lang: Lang::JavaScript, name: "JavaScript", exts: &["js", "jsx", "mjs", "cjs"], sep: ".",
+    Spec { lang: Lang::JavaScript, name: "JavaScript", exts: &["js", "jsx", "mjs", "cjs"], filenames: &[], sep: ".",
            grammar: || tree_sitter_javascript::LANGUAGE.into() },
-    Spec { lang: Lang::Go, name: "Go", exts: &["go"], sep: ".",
+    Spec { lang: Lang::Go, name: "Go", exts: &["go"], filenames: &[], sep: ".",
            grammar: || tree_sitter_go::LANGUAGE.into() },
-    Spec { lang: Lang::Java, name: "Java", exts: &["java"], sep: ".",
+    Spec { lang: Lang::Java, name: "Java", exts: &["java"], filenames: &[], sep: ".",
            grammar: || tree_sitter_java::LANGUAGE.into() },
-    Spec { lang: Lang::C, name: "C", exts: &["c"], sep: "::",
+    Spec { lang: Lang::C, name: "C", exts: &["c"], filenames: &[], sep: "::",
            grammar: || tree_sitter_c::LANGUAGE.into() },
     // `.h` belongs to the C++ grammar: it accepts C, so a C++ header parses
     // correctly and a C header loses nothing.
-    Spec { lang: Lang::Cpp, name: "C++", exts: &["cpp", "cc", "cxx", "c++", "hpp", "hh", "hxx", "h"], sep: "::",
+    Spec { lang: Lang::Cpp, name: "C++", exts: &["cpp", "cc", "cxx", "c++", "hpp", "hh", "hxx", "h"], filenames: &[], sep: "::",
            grammar: || tree_sitter_cpp::LANGUAGE.into() },
-    Spec { lang: Lang::CSharp, name: "C#", exts: &["cs"], sep: ".",
+    Spec { lang: Lang::CSharp, name: "C#", exts: &["cs"], filenames: &[], sep: ".",
            grammar: || tree_sitter_c_sharp::LANGUAGE.into() },
+    Spec { lang: Lang::Ruby, name: "Ruby", exts: &["rb", "rake", "gemspec"],
+           filenames: &["Rakefile", "Gemfile", "Guardfile", "Capfile", "Vagrantfile", "Podfile", "Brewfile"],
+           sep: "#", grammar: || tree_sitter_ruby::LANGUAGE.into() },
 ];
 
 /// Every supported language, in display order.
@@ -76,6 +82,7 @@ pub const ALL: &[Lang] = &[
     Lang::C,
     Lang::Cpp,
     Lang::CSharp,
+    Lang::Ruby,
 ];
 
 impl Lang {
@@ -96,9 +103,13 @@ impl Lang {
             .map(|s| s.lang)
     }
 
-    /// Map a path (relative or absolute) to a language by its extension.
+    /// Map a path (relative or absolute) to a language: by whole file name
+    /// first (`Rakefile`), then by extension.
     pub fn from_path(path: &str) -> Option<Lang> {
         let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        if let Some(spec) = SPECS.iter().find(|s| s.filenames.contains(&name)) {
+            return Some(spec.lang);
+        }
         let (_, ext) = name.rsplit_once('.')?;
         Lang::from_ext(ext)
     }
@@ -106,6 +117,11 @@ impl Lang {
     /// File extensions handled by this language.
     pub fn extensions(self) -> &'static [&'static str] {
         self.spec().exts
+    }
+
+    /// Whole file names handled by this language.
+    pub fn filenames(self) -> &'static [&'static str] {
+        self.spec().filenames
     }
 
     /// Human-readable language name.
@@ -140,6 +156,11 @@ impl std::fmt::Display for Lang {
 /// Is this extension handled by a structural extractor?
 pub fn is_supported_ext(ext: &str) -> bool {
     Lang::from_ext(ext).is_some()
+}
+
+/// Every whole file name that implies a language.
+pub fn supported_filenames() -> impl Iterator<Item = &'static str> {
+    SPECS.iter().flat_map(|s| s.filenames.iter().copied())
 }
 
 /// Every supported extension, flattened.
@@ -191,6 +212,16 @@ mod tests {
     }
 
     #[test]
+    fn extensionless_ruby_files_are_detected_by_name() {
+        assert_eq!(Lang::from_path("Rakefile"), Some(Lang::Ruby));
+        assert_eq!(Lang::from_path("app/Gemfile"), Some(Lang::Ruby));
+        assert_eq!(Lang::from_path("Vagrantfile"), Some(Lang::Ruby));
+        assert_eq!(Lang::from_path("db/migrate.rake"), Some(Lang::Ruby));
+        // The convention is capitalised; `gemfile` is not it.
+        assert_eq!(Lang::from_path("gemfile"), None);
+    }
+
+    #[test]
     fn every_grammar_loads_into_a_parser() {
         for lang in ALL {
             let mut parser = tree_sitter::Parser::new();
@@ -216,6 +247,10 @@ mod tests {
 
     #[test]
     fn extensions_are_unique_across_languages() {
+        let mut names = std::collections::HashSet::new();
+        for name in supported_filenames() {
+            assert!(names.insert(name), "file name {name} claimed twice");
+        }
         let mut seen = std::collections::HashSet::new();
         for ext in supported_extensions() {
             assert_eq!(ext, ext.to_ascii_lowercase(), "{ext} must be lowercase");
