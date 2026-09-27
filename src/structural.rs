@@ -590,6 +590,7 @@ impl<'a> Extractor<'a> {
                         }
                         Lang::Go => self.visit_go(node, &mut q),
                         Lang::Java => self.visit_java(node, &mut q),
+                        Lang::C | Lang::Cpp => self.visit_c(node, &mut q),
                     }
                     stack.extend(scheduled.drain(..).rev());
                 }
@@ -1972,6 +1973,422 @@ impl<'a> Extractor<'a> {
         Some(self.text(ty).to_string())
     }
 
+    // ── C / C++ ────────────────────────────────────────────────────────────
+    //
+    // One visitor for both: every C construct is also a C++ construct, and
+    // `.h` files are parsed with the C++ grammar because it accepts C.
+
+    fn visit_c<'t>(&mut self, node: Node<'t>, q: &mut Queue<'_, 't>) {
+        match node.kind() {
+            "preproc_include" => {
+                if let Some(path) = node.child_by_field_name("path") {
+                    // `<stdio.h>` and `"util.h"` both reduce to the path; a
+                    // system header simply resolves to nothing.
+                    let raw = self.text(path);
+                    let module = raw.trim_start_matches('<').trim_end_matches('>');
+                    let module = string_literal_value(module);
+                    self.push_import(node, &module, Vec::new());
+                }
+            }
+            "preproc_def" | "preproc_function_def" => {
+                let Some(name_node) = node.child_by_field_name("name") else {
+                    return;
+                };
+                let kind = if node.kind() == "preproc_function_def" {
+                    SymbolKind::Macro
+                } else {
+                    SymbolKind::Constant
+                };
+                let name = self.text(name_node);
+                let end = node.child_by_field_name("value").map(|v| v.start_byte());
+                self.push_symbol(node, name_node, name, kind, true, end);
+            }
+            // `using namespace a::b;` and `using a::b::C;` are dependency
+            // edges, so rules about forbidden imports can see them.
+            "using_declaration" => {
+                let text = compact_expr(self.text(node));
+                let path = text
+                    .trim_start_matches("using")
+                    .trim()
+                    .trim_start_matches("namespace")
+                    .trim()
+                    .trim_end_matches(';')
+                    .trim();
+                if !path.is_empty() {
+                    self.push_import(node, path, Vec::new());
+                }
+            }
+            "namespace_definition" => {
+                let name = self
+                    .field_text(node, "name")
+                    .map(compact_expr)
+                    .unwrap_or_default();
+                if let Some(name_node) = node.child_by_field_name("name") {
+                    self.push_symbol(
+                        node,
+                        name_node,
+                        &name,
+                        SymbolKind::Module,
+                        true,
+                        self.first_brace(node),
+                    );
+                }
+                // An anonymous namespace is internal linkage, not a scope worth
+                // qualifying members with.
+                if name.is_empty() {
+                    q.children(node);
+                    return;
+                }
+                self.push_scope(&name, ScopeKind::Module, Container::Plain, true);
+                q.body_of(node);
+                q.pop_scope();
+            }
+            "type_definition" => self.c_typedef(node, q),
+            "struct_specifier" | "class_specifier" | "union_specifier" => self.c_type(node, q),
+            "enum_specifier" => self.c_enum(node),
+            // The name lives on the wrapped declaration.
+            "template_declaration" => q.children(node),
+            "function_definition" => self.c_function(node, q),
+            // Inside a class body this is a member: a method declaration, or a
+            // field. Elsewhere it is a prototype or a global.
+            "field_declaration" | "declaration" => self.c_declaration(node, q),
+            "call_expression" => {
+                if let Some(func) = node.child_by_field_name("function") {
+                    match func.kind() {
+                        "identifier" | "field_identifier" => {
+                            let name = self.text(func);
+                            self.push_call(node, name, None);
+                        }
+                        "field_expression" => {
+                            if let Some(field) = self.field_text(func, "field") {
+                                let receiver = self.field_text(func, "argument");
+                                self.push_call(node, field, receiver);
+                            }
+                        }
+                        "qualified_identifier" => {
+                            let (scope, name) = self.c_qualified(func);
+                            self.push_call(node, &name, scope.as_deref());
+                        }
+                        _ => {}
+                    }
+                }
+                q.children(node);
+            }
+            // `Type name(args);` is a constructor call, not a declaration.
+            "new_expression" => {
+                if let Some(ty) = node.child_by_field_name("type") {
+                    let name = compact_expr(self.text(ty));
+                    let (scope, simple) = match name.rsplit_once("::") {
+                        Some((scope, simple)) => (Some(scope.to_string()), simple.to_string()),
+                        None => (None, name),
+                    };
+                    self.push_call(node, &simple, scope.as_deref());
+                }
+                q.children(node);
+            }
+            "comment" | "string_literal" | "raw_string_literal" | "char_literal"
+            | "system_lib_string" | "preproc_arg" => {}
+            _ => q.children(node),
+        }
+    }
+
+    /// `typedef struct {...} Name;` / `typedef int Alias;`
+    fn c_typedef<'t>(&mut self, node: Node<'t>, q: &mut Queue<'_, 't>) {
+        let Some(declarator) = node.child_by_field_name("declarator") else {
+            return;
+        };
+        let Some((name_node, _)) = self.c_declarator_name(declarator) else {
+            return;
+        };
+        let name = self.text(name_node);
+        let ty = node.child_by_field_name("type");
+        let kind = match ty.map(|t| t.kind()) {
+            Some("struct_specifier") | Some("union_specifier") => SymbolKind::Struct,
+            Some("class_specifier") => SymbolKind::Class,
+            Some("enum_specifier") => SymbolKind::Enum,
+            _ => SymbolKind::TypeAlias,
+        };
+        let end = self.first_brace(node).or(Some(node.end_byte()));
+        self.push_symbol(node, name_node, name, kind, !self.c_is_static(node), end);
+        // A tagged body (`typedef struct Point {...} Point`) still declares its
+        // own members; visit it without re-declaring the alias.
+        if let Some(ty) = ty {
+            if matches!(
+                ty.kind(),
+                "struct_specifier" | "union_specifier" | "class_specifier"
+            ) {
+                self.c_type_body(ty, name, q);
+            } else if ty.kind() == "enum_specifier" {
+                self.c_enum_members(ty, None);
+            }
+        }
+    }
+
+    /// A struct/class/union declaration, with its members.
+    fn c_type<'t>(&mut self, node: Node<'t>, q: &mut Queue<'_, 't>) {
+        let Some(name_node) = node.child_by_field_name("name") else {
+            // An anonymous aggregate inside a typedef or variable declaration.
+            q.children(node);
+            return;
+        };
+        let name = self.text(name_node);
+        let kind = match node.kind() {
+            "class_specifier" => SymbolKind::Class,
+            _ => SymbolKind::Struct,
+        };
+        self.push_symbol(
+            node,
+            name_node,
+            name,
+            kind,
+            !self.c_is_static(node),
+            self.first_brace(node),
+        );
+        self.c_type_body(node, name, q);
+    }
+
+    /// Visit a type's members with the type pushed as their container.
+    fn c_type_body<'t>(&mut self, node: Node<'t>, name: &str, q: &mut Queue<'_, 't>) {
+        if node.child_by_field_name("body").is_none() {
+            return;
+        }
+        self.push_scope(name, ScopeKind::Type, Container::Plain, true);
+        q.body_of(node);
+        q.pop_scope();
+    }
+
+    fn c_enum(&mut self, node: Node) {
+        let Some(name_node) = node.child_by_field_name("name") else {
+            self.c_enum_members(node, None);
+            return;
+        };
+        let name = self.text(name_node);
+        self.push_symbol(
+            node,
+            name_node,
+            name,
+            SymbolKind::Enum,
+            !self.c_is_static(node),
+            self.first_brace(node),
+        );
+        // `enum class` scopes its enumerators; a plain `enum` leaks them into
+        // the surrounding scope.
+        let scoped = has_child(node, "class") || has_child(node, "struct");
+        self.c_enum_members(node, scoped.then_some(name));
+    }
+
+    fn c_enum_members(&mut self, node: Node, scope: Option<&str>) {
+        let Some(body) = node.child_by_field_name("body") else {
+            return;
+        };
+        if let Some(scope) = scope {
+            self.push_scope(scope, ScopeKind::Type, Container::Plain, true);
+        }
+        let mut members = Vec::new();
+        collect_kinds(body, &["enumerator"], 1, &mut members);
+        for member in members {
+            if let Some(name_node) = member.child_by_field_name("name") {
+                let name = self.text(name_node);
+                self.push_symbol(
+                    member,
+                    name_node,
+                    name,
+                    SymbolKind::Constant,
+                    true,
+                    Some(member.end_byte()),
+                );
+            }
+        }
+        if scope.is_some() {
+            self.scopes.pop();
+        }
+    }
+
+    /// A function or method definition, including an out-of-line `T::m` body.
+    fn c_function<'t>(&mut self, node: Node<'t>, q: &mut Queue<'_, 't>) {
+        let Some(declarator) = node.child_by_field_name("declarator") else {
+            return;
+        };
+        let Some((name_node, _)) = self.c_declarator_name(declarator) else {
+            q.children(node);
+            return;
+        };
+        let (scope, name) = if name_node.kind() == "qualified_identifier" {
+            let (scope, name) = self.c_qualified(name_node);
+            (scope, name)
+        } else {
+            (None, self.text(name_node).to_string())
+        };
+        // The name node for a qualified definition is the whole path; point the
+        // symbol at its last segment.
+        let name_node = self.c_last_name_node(name_node);
+        let pushed_scope = scope.is_some();
+        if let Some(scope) = &scope {
+            self.push_scope(scope, ScopeKind::Type, Container::Plain, true);
+        }
+        let kind = if pushed_scope || self.in_type_scope() {
+            SymbolKind::Method
+        } else {
+            SymbolKind::Function
+        };
+        let exported = self.c_visibility(node);
+        self.push_symbol(node, name_node, &name, kind, exported, None);
+        let caller = self.caller_name(&name);
+        self.enter_callable(caller, q, |q| q.body_of(node));
+        if pushed_scope {
+            q.pop_scope();
+        }
+    }
+
+    /// A member declaration inside a type, or a prototype/global outside one.
+    fn c_declaration<'t>(&mut self, node: Node<'t>, q: &mut Queue<'_, 't>) {
+        let in_type = self.in_type_scope();
+        let mut declarators = Vec::new();
+        collect_kinds(
+            node,
+            &[
+                "function_declarator",
+                "init_declarator",
+                "pointer_declarator",
+                "array_declarator",
+                "reference_declarator",
+                "identifier",
+                "field_identifier",
+            ],
+            1,
+            &mut declarators,
+        );
+        let is_const = self.text(node).starts_with("const") || self.text(node).contains(" const ");
+        for declarator in declarators {
+            let Some((name_node, is_function)) = self.c_declarator_name(declarator) else {
+                continue;
+            };
+            let name = self.text(self.c_last_name_node(name_node)).to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let kind = match (is_function, in_type, is_const) {
+                (true, true, _) => SymbolKind::Method,
+                (true, false, _) => SymbolKind::Function,
+                (false, _, true) => SymbolKind::Constant,
+                (false, _, false) => SymbolKind::Variable,
+            };
+            // A prototype in a header is the interface others compile against;
+            // in a .c file it is a forward declaration the definition repeats.
+            if is_function && !in_type && !self.c_is_header() {
+                continue;
+            }
+            // Locals are not part of a file's structure.
+            if !is_function && !in_type && !self.at_top_level() {
+                continue;
+            }
+            self.push_symbol(
+                node,
+                name_node,
+                &name,
+                kind,
+                self.c_visibility(node),
+                Some(node.end_byte()),
+            );
+        }
+        q.children(node);
+    }
+
+    /// Peel pointer/array/reference/init/parenthesised declarators down to the
+    /// declared name, reporting whether a function declarator was on the way.
+    fn c_declarator_name<'t>(&self, node: Node<'t>) -> Option<(Node<'t>, bool)> {
+        let mut node = node;
+        let mut is_function = false;
+        for _ in 0..16 {
+            match node.kind() {
+                "identifier"
+                | "field_identifier"
+                | "type_identifier"
+                | "qualified_identifier"
+                | "destructor_name"
+                | "operator_name" => return Some((node, is_function)),
+                "function_declarator" => {
+                    is_function = true;
+                    node = node.child_by_field_name("declarator")?;
+                }
+                "pointer_declarator"
+                | "array_declarator"
+                | "reference_declarator"
+                | "init_declarator"
+                | "parenthesized_declarator"
+                | "attributed_declarator" => {
+                    node = node
+                        .child_by_field_name("declarator")
+                        .or_else(|| node.named_child(0))?;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// `a::b::C` → (Some("a::b"), "C").
+    fn c_qualified(&self, node: Node) -> (Option<String>, String) {
+        let text = compact_expr(self.text(node));
+        match text.rsplit_once("::") {
+            Some((scope, name)) if !scope.is_empty() && !name.is_empty() => {
+                (Some(scope.to_string()), name.to_string())
+            }
+            _ => (None, text),
+        }
+    }
+
+    /// The innermost name node of a (possibly qualified) declarator.
+    fn c_last_name_node<'t>(&self, node: Node<'t>) -> Node<'t> {
+        let mut node = node;
+        while node.kind() == "qualified_identifier" {
+            match node.child_by_field_name("name") {
+                Some(name) => node = name,
+                None => break,
+            }
+        }
+        node
+    }
+
+    fn c_is_static(&self, node: Node) -> bool {
+        let mut cursor = node.walk();
+        let found = node
+            .children(&mut cursor)
+            .any(|c| c.kind() == "storage_class_specifier" && self.text(c) == "static");
+        found
+    }
+
+    fn c_is_header(&self) -> bool {
+        matches!(
+            self.path.rsplit_once('.').map(|(_, ext)| ext),
+            Some("h" | "hpp" | "hh" | "hxx" | "H")
+        )
+    }
+
+    /// `static` means internal linkage; inside a type, the access specifier in
+    /// effect decides, defaulting to public for a struct and private for a
+    /// class.
+    fn c_visibility(&self, node: Node) -> bool {
+        if self.c_is_static(node) {
+            return false;
+        }
+        if !self.in_type_scope() {
+            return true;
+        }
+        let default_public = matches!(
+            node.parent().and_then(|p| p.parent()).map(|p| p.kind()),
+            Some("struct_specifier" | "union_specifier")
+        );
+        let mut sibling = node.prev_named_sibling();
+        while let Some(current) = sibling {
+            if current.kind() == "access_specifier" {
+                return self.text(current).starts_with("public");
+            }
+            sibling = current.prev_named_sibling();
+        }
+        default_public
+    }
+
     // ── Java ───────────────────────────────────────────────────────────────
 
     fn visit_java<'t>(&mut self, node: Node<'t>, q: &mut Queue<'_, 't>) {
@@ -2431,7 +2848,9 @@ fn extract_routes(lang: Lang, rel: &Arc<str>, text: &str, routes: &mut Vec<Route
         Lang::TypeScript | Lang::Tsx | Lang::JavaScript => es_routes(rel, text, routes, &lines),
         Lang::Python => python_routes(rel, text, routes, &lines),
         Lang::Go => go_routes(rel, text, routes, &lines),
-        Lang::Java => {} // extracted from annotations during the AST walk
+        // Java routes come from annotations during the AST walk; C and C++ have
+        // no dominant framework convention to key on.
+        Lang::Java | Lang::C | Lang::Cpp => {}
     }
 }
 
@@ -3723,6 +4142,7 @@ impl<'g> Resolver<'g> {
             Lang::Rust => self.resolve_rust(&imp.from_file, imp),
             Lang::Go => self.resolve_go(&imp.to_module),
             Lang::Java => self.resolve_java(&imp.to_module),
+            Lang::C | Lang::Cpp => self.resolve_c(&imp.from_file, &imp.to_module),
         }
     }
 
@@ -3874,37 +4294,70 @@ impl<'g> Resolver<'g> {
     }
 
     fn resolve_java(&self, spec: &str) -> Option<String> {
-        if spec.ends_with(".*") {
-            return None;
-        }
-        let index = self.by_basename.get_or_init(|| {
+        self.resolve_dotted(spec, &["java"])
+    }
+
+    /// Every file indexed by its base name, for languages whose imports name a
+    /// namespace rather than a path.
+    fn basenames(&self) -> &HashMap<&'g str, Vec<&'g str>> {
+        self.by_basename.get_or_init(|| {
             let mut map: HashMap<&str, Vec<&str>> = HashMap::new();
             for path in self.graph.files.keys() {
-                if path.ends_with(".java") {
-                    let base = path.rsplit('/').next().unwrap_or(path);
-                    map.entry(base).or_default().push(path.as_str());
-                }
+                let base = path.rsplit('/').next().unwrap_or(path);
+                map.entry(base).or_default().push(path.as_str());
             }
             map
-        });
-        let segs: Vec<&str> = spec.split('.').collect();
-        // `com.x.Foo` or (static import) `com.x.Foo.member`.
+        })
+    }
+
+    /// Map a dotted namespace path (`com.x.Foo`, `App.Data.User`) to the file
+    /// declaring it, by matching the tail of the path against real paths.
+    /// The source root (`src/main/java`, `lib`, …) does not have to be known.
+    fn resolve_dotted(&self, spec: &str, exts: &[&str]) -> Option<String> {
+        let spec = spec.trim_end_matches("._").trim();
+        if spec.is_empty() || spec.ends_with(".*") || spec.ends_with('*') {
+            return None;
+        }
+        let index = self.basenames();
+        let segs: Vec<&str> = spec.split('.').filter(|s| !s.is_empty()).collect();
+        // `com.x.Foo`, or a member import naming `com.x.Foo.member`.
         for take in [segs.len(), segs.len().saturating_sub(1)] {
             if take == 0 {
                 continue;
             }
-            let class_path = format!("{}.java", segs[..take].join("/"));
-            let base = format!("{}.java", segs[take - 1]);
-            if let Some(candidates) = index.get(base.as_str()) {
-                if let Some(found) = candidates
-                    .iter()
-                    .find(|c| **c == class_path || c.ends_with(&format!("/{class_path}")))
-                {
-                    return Some(found.to_string());
+            for ext in exts {
+                let path = format!("{}.{ext}", segs[..take].join("/"));
+                let base = format!("{}.{ext}", segs[take - 1]);
+                if let Some(candidates) = index.get(base.as_str()) {
+                    if let Some(found) = candidates
+                        .iter()
+                        .find(|c| **c == path || c.ends_with(&format!("/{path}")))
+                    {
+                        return Some(found.to_string());
+                    }
                 }
             }
         }
         None
+    }
+
+    /// `#include "a/b.h"`: relative to the including file first, then the
+    /// repository root and the usual include roots.
+    fn resolve_c(&self, from: &str, spec: &str) -> Option<String> {
+        if spec.is_empty() {
+            return None;
+        }
+        let relative = if spec.starts_with("./") || spec.starts_with("../") {
+            resolve_relative(parent_dir(from), spec)
+        } else {
+            Some(join_path(parent_dir(from), spec))
+        };
+        self.first_existing(relative.into_iter().chain([
+            spec.to_string(),
+            format!("include/{spec}"),
+            format!("src/{spec}"),
+            format!("lib/{spec}"),
+        ]))
     }
 }
 
@@ -4367,6 +4820,223 @@ public class Svc {
         assert_eq!(route("GET", "/api/users/{id}").unwrap().handler, "Svc.get");
         assert!(route("POST", "/api/users").is_some());
         assert!(route("PUT", "/api/legacy").is_some());
+    }
+
+    // ── C / C++ ──
+
+    #[test]
+    fn c_types_functions_macros_and_calls() {
+        let code = r#"
+#include <stdio.h>
+#include "local/util.h"
+#define MAX 10
+#define SQUARE(x) ((x) * (x))
+typedef struct Point { int x; int y; } Point;
+typedef enum Color { RED, GREEN } Color;
+typedef int Weight;
+static int helper(int a) { return a; }
+int process(Point *p) {
+    helper(p->x);
+    printf("%d", MAX);
+    return 0;
+}
+"#;
+        let facts = extract_with_lang("src/app.c", Lang::C, code);
+        assert_eq!(facts.language, Some(Lang::C));
+
+        assert_eq!(sym(&facts, "Point").kind, SymbolKind::Struct);
+        assert_eq!(sym(&facts, "Color").kind, SymbolKind::Enum);
+        assert_eq!(sym(&facts, "Weight").kind, SymbolKind::TypeAlias);
+        assert_eq!(sym(&facts, "MAX").kind, SymbolKind::Constant);
+        assert_eq!(sym(&facts, "SQUARE").kind, SymbolKind::Macro);
+        assert_eq!(sym(&facts, "RED").kind, SymbolKind::Constant);
+        assert_eq!(sym(&facts, "process").kind, SymbolKind::Function);
+        assert!(sym(&facts, "process").exported);
+        assert!(
+            !sym(&facts, "helper").exported,
+            "static means internal linkage"
+        );
+        assert_eq!(
+            sym(&facts, "process").signature,
+            "int process(Point *p)",
+            "the body is stripped"
+        );
+
+        let modules: Vec<&str> = facts.imports.iter().map(|i| i.to_module.as_str()).collect();
+        assert_eq!(modules, vec!["stdio.h", "local/util.h"]);
+
+        assert!(has_call(&facts, "process", "helper"));
+        assert!(has_call(&facts, "process", "printf"));
+        // A struct field read is not a call.
+        assert!(!has_call(&facts, "process", "x"));
+    }
+
+    #[test]
+    fn c_prototypes_count_only_in_headers() {
+        let header = extract_with_lang("include/api.h", Lang::Cpp, "int api_run(int a);\n");
+        assert_eq!(
+            sym(&header, "api_run").kind,
+            SymbolKind::Function,
+            "a header prototype is the interface"
+        );
+
+        let source = extract_with_lang(
+            "src/api.c",
+            Lang::C,
+            "static int helper(int a);\nstatic int helper(int a) { return a; }\n",
+        );
+        let helpers = source.symbols.iter().filter(|s| s.name == "helper").count();
+        assert_eq!(
+            helpers, 1,
+            "a forward declaration must not duplicate its definition"
+        );
+    }
+
+    #[test]
+    fn cpp_namespaces_classes_members_and_out_of_line_definitions() {
+        let code = r#"
+#include <string>
+using namespace app::util;
+namespace app {
+namespace db {
+
+class Pool {
+public:
+    Pool();
+    int query(const std::string& sql);
+    static int opened;
+private:
+    int count_;
+    void reset();
+};
+
+struct Row {
+    int id;
+    int value() const;
+};
+
+enum class Mode { Fast, Slow };
+
+template <typename T>
+T identity(T v) { return v; }
+
+}  // namespace db
+}  // namespace app
+
+int app::db::Pool::query(const std::string& sql) {
+    this->reset();
+    helper();
+    return app::db::count(sql);
+}
+"#;
+        let facts = extract_with_lang("src/pool.cpp", Lang::Cpp, code);
+
+        assert_eq!(sym(&facts, "Pool").kind, SymbolKind::Class);
+        assert_eq!(
+            sym(&facts, "Pool").parent.as_deref(),
+            Some("app::db"),
+            "nested namespaces qualify their types"
+        );
+        assert_eq!(sym(&facts, "Row").kind, SymbolKind::Struct);
+        assert_eq!(sym(&facts, "Mode").kind, SymbolKind::Enum);
+        assert_eq!(
+            sym(&facts, "Fast").parent.as_deref(),
+            Some("app::db::Mode"),
+            "`enum class` scopes its enumerators"
+        );
+        assert_eq!(sym(&facts, "identity").kind, SymbolKind::Function);
+        assert_eq!(sym(&facts, "app").kind, SymbolKind::Module);
+
+        // Access specifiers decide visibility, defaulting to private for a
+        // class and public for a struct.
+        assert!(sym(&facts, "query").exported);
+        assert_eq!(sym(&facts, "query").kind, SymbolKind::Method);
+        assert!(!sym(&facts, "reset").exported);
+        assert!(!sym(&facts, "count_").exported);
+        assert!(sym(&facts, "value").exported, "struct members are public");
+        assert!(sym(&facts, "id").exported);
+
+        // Both the in-class declaration and the out-of-line definition are
+        // methods of Pool, not free functions.
+        let definitions: Vec<&Symbol> = facts
+            .symbols
+            .iter()
+            .filter(|s| s.name == "query" && s.kind == SymbolKind::Method)
+            .collect();
+        assert_eq!(
+            definitions.len(),
+            2,
+            "declaration and definition: {:?}",
+            definitions.iter().map(|s| &s.parent).collect::<Vec<_>>()
+        );
+        assert!(
+            definitions
+                .iter()
+                .all(|s| s.parent.as_deref() == Some("app::db::Pool")),
+            "an out-of-line definition carries its class"
+        );
+
+        assert!(has_call(&facts, "app::db::Pool::query", "reset"));
+        assert!(has_call(&facts, "app::db::Pool::query", "helper"));
+        assert!(has_call(&facts, "app::db::Pool::query", "count"));
+        let using: Vec<&str> = facts.imports.iter().map(|i| i.to_module.as_str()).collect();
+        assert!(
+            using.contains(&"app::util"),
+            "using declarations: {using:?}"
+        );
+    }
+
+    #[test]
+    fn cpp_calls_record_their_receiver() {
+        let facts = extract_with_lang(
+            "src/main.cpp",
+            Lang::Cpp,
+            "void run() {\n  Pool p;\n  p.query(\"x\");\n  app::db::connect();\n  auto* q = new Pool();\n}\n",
+        );
+        let edge = |callee: &str| {
+            facts
+                .call_edges
+                .iter()
+                .find(|e| e.callee == callee)
+                .unwrap_or_else(|| panic!("no call to {callee}: {:?}", facts.call_edges))
+        };
+        assert_eq!(edge("query").qualifier.as_deref(), Some("p"));
+        assert_eq!(edge("connect").qualifier.as_deref(), Some("app::db"));
+        assert_eq!(
+            edge("Pool").qualifier,
+            None,
+            "`new Pool()` is a construction"
+        );
+    }
+
+    #[test]
+    fn c_includes_resolve_to_repository_headers() {
+        let graph = graph_of(&[
+            (
+                "src/app.c",
+                "#include \"util.h\"\n#include \"../include/api.h\"\n#include <stdio.h>\n",
+            ),
+            ("src/util.h", "int util(void);\n"),
+            ("include/api.h", "int api(void);\n"),
+        ]);
+        let resolver = Resolver::new(&graph);
+        let resolved: Vec<Option<String>> = graph
+            .file("src/app.c")
+            .expect("indexed")
+            .facts
+            .imports
+            .iter()
+            .map(|i| resolver.resolve(i))
+            .collect();
+        assert_eq!(
+            resolved,
+            vec![
+                Some("src/util.h".to_string()),
+                Some("include/api.h".to_string()),
+                None,
+            ],
+            "a system header resolves to nothing"
+        );
     }
 
     // ── Graph queries ──

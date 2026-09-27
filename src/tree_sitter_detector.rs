@@ -20,6 +20,8 @@ pub enum Lang {
     JavaScript,
     Go,
     Java,
+    C,
+    Cpp,
 }
 
 /// One row of the registry.
@@ -51,6 +53,12 @@ const SPECS: &[Spec] = &[
            grammar: || tree_sitter_go::LANGUAGE.into() },
     Spec { lang: Lang::Java, name: "Java", exts: &["java"], sep: ".",
            grammar: || tree_sitter_java::LANGUAGE.into() },
+    Spec { lang: Lang::C, name: "C", exts: &["c"], sep: "::",
+           grammar: || tree_sitter_c::LANGUAGE.into() },
+    // `.h` belongs to the C++ grammar: it accepts C, so a C++ header parses
+    // correctly and a C header loses nothing.
+    Spec { lang: Lang::Cpp, name: "C++", exts: &["cpp", "cc", "cxx", "c++", "hpp", "hh", "hxx", "h"], sep: "::",
+           grammar: || tree_sitter_cpp::LANGUAGE.into() },
 ];
 
 /// Every supported language, in display order.
@@ -62,6 +70,8 @@ pub const ALL: &[Lang] = &[
     Lang::JavaScript,
     Lang::Go,
     Lang::Java,
+    Lang::C,
+    Lang::Cpp,
 ];
 
 impl Lang {
@@ -147,6 +157,12 @@ mod tests {
         assert_eq!(Lang::from_ext("py"), Some(Lang::Python));
         assert_eq!(Lang::from_ext("go"), Some(Lang::Go));
         assert_eq!(Lang::from_ext("java"), Some(Lang::Java));
+        assert_eq!(Lang::from_ext("c"), Some(Lang::C));
+        assert_eq!(Lang::from_ext("cpp"), Some(Lang::Cpp));
+        assert_eq!(Lang::from_ext("cc"), Some(Lang::Cpp));
+        // A header is parsed as C++ whichever language wrote it.
+        assert_eq!(Lang::from_ext("h"), Some(Lang::Cpp));
+        assert_eq!(Lang::from_ext("hpp"), Some(Lang::Cpp));
     }
 
     #[test]
