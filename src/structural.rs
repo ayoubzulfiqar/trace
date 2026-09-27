@@ -2869,32 +2869,47 @@ impl StructuralGraph {
     /// against the qualified name.
     pub fn find_symbols(&self, query: &SymbolQuery) -> Vec<(&Symbol, u32)> {
         let text = query.text.trim();
-        let qualified = text.contains("::") || text.contains('.');
         let needle = normalize_qualified(text);
-        let needle_lower = needle.to_lowercase();
-        let mut hits: Vec<(&Symbol, u32)> = self
-            .symbols()
-            .filter(|s| query.kind.is_none_or(|k| s.kind == k))
-            .filter(|s| !query.exported_only || s.exported)
-            .filter(|s| {
-                query
-                    .path_prefix
-                    .is_none_or(|p| path_has_prefix(&s.file, p))
-            })
-            .filter_map(|s| {
-                if needle.is_empty() {
-                    return Some((s, 1));
-                }
-                let hay = if qualified {
-                    normalize_qualified(&s.qualified_name())
-                } else {
-                    s.name.clone()
+        let qualified = needle.contains("::");
+        // Reused across symbols so a qualified search allocates once, not once
+        // per candidate.
+        let mut hay = String::new();
+        let mut hits: Vec<(&Symbol, u32)> = Vec::new();
+        for sym in self.symbols() {
+            if !query.kind.is_none_or(|k| sym.kind == k) {
+                continue;
+            }
+            if query.exported_only && !sym.exported {
+                continue;
+            }
+            if !query
+                .path_prefix
+                .is_none_or(|p| path_has_prefix(&sym.file, p))
+            {
+                continue;
+            }
+            if needle.is_empty() {
+                hits.push((sym, 1));
+                continue;
+            }
+            let score = if qualified {
+                // A needle containing `::` can only match a qualified name, and
+                // only members have one: a bare name holds no separator.
+                let Some(parent) = sym.parent.as_deref() else {
+                    continue;
                 };
-                let score = match_score(&hay, &needle, &needle_lower)?;
-                let bonus = u32::from(s.exported) * 3 + u32::from(s.parent.is_none());
-                Some((s, score + bonus))
-            })
-            .collect();
+                hay.clear();
+                push_normalized(&mut hay, parent);
+                hay.push_str("::");
+                push_normalized(&mut hay, &sym.name);
+                match_score(&hay, &needle)
+            } else {
+                match_score(&sym.name, &needle)
+            };
+            let Some(score) = score else { continue };
+            let bonus = u32::from(sym.exported) * 3 + u32::from(sym.parent.is_none());
+            hits.push((sym, score + bonus));
+        }
         hits.sort_by(|a, b| {
             b.1.cmp(&a.1)
                 .then_with(|| a.0.name.len().cmp(&b.0.name.len()))
@@ -2940,16 +2955,23 @@ impl StructuralGraph {
     /// Everything called from inside callables named `symbol`.
     pub fn find_callees(&self, symbol: &str, file: Option<&str>) -> Vec<&CallEdge> {
         let wanted = normalize_qualified(symbol);
-        let qualified = symbol.contains("::") || symbol.contains('.');
+        let qualified = wanted.contains("::");
+        let wanted_last = last_segment(&wanted);
+        let suffix = format!("::{wanted}");
         self.call_edges()
             .filter(|e| file.is_none_or(|f| &*e.from_file == f))
             .filter(|e| {
-                let caller = normalize_qualified(&e.caller);
-                if qualified {
-                    caller == wanted || caller.ends_with(&format!("::{wanted}"))
-                } else {
-                    last_segment(&caller) == wanted
+                // Every match — qualified or not — needs the caller's last
+                // segment. Checking it first keeps the common miss allocation
+                // free, and only a name match pays for normalising the caller.
+                if last_segment(&e.caller) != wanted_last {
+                    return false;
                 }
+                if !qualified {
+                    return true;
+                }
+                let caller = normalize_qualified(&e.caller);
+                caller == wanted || caller.ends_with(&suffix)
             })
             .collect()
     }
@@ -3082,38 +3104,129 @@ fn classify_call(edge: &CallEdge, qualifier: &str) -> Option<CallMatch> {
 }
 
 /// Scoring for symbol search (higher is better); `None` means no match.
-fn match_score(hay: &str, needle: &str, needle_lower: &str) -> Option<u32> {
+///
+/// Every tier is allocation free: this runs once per candidate symbol, so a
+/// single `to_lowercase()` here is one allocation per symbol per query.
+fn match_score(hay: &str, needle: &str) -> Option<u32> {
     if hay == needle {
         return Some(100);
     }
-    let hay_lower = hay.to_lowercase();
-    if hay_lower == needle_lower {
+    if eq_fold(hay, needle) {
         return Some(90);
     }
-    if hay.ends_with(&format!("::{needle}")) {
+    // `hay` ends with `::needle` — a member matched by its own name.
+    if hay.len() > needle.len() + 2
+        && hay.ends_with(needle)
+        && hay[..hay.len() - needle.len()].ends_with("::")
+    {
         return Some(85);
     }
-    if hay_lower.starts_with(needle_lower) {
+    if starts_with_fold(hay, needle) {
         return Some(70);
     }
-    if hay_lower.contains(needle_lower) {
+    if contains_fold(hay, needle) {
         return Some(50);
     }
     // Subsequence ("gso" → "get_symbol_outline"), anchored at the first char.
-    let mut chars = hay_lower.chars();
+    if subsequence_fold(hay, needle) {
+        return Some(20);
+    }
+    None
+}
+
+/// Case-folded characters of `s`, without allocating.
+fn fold_chars(s: &str) -> impl Iterator<Item = char> + Clone + '_ {
+    s.chars().flat_map(char::to_lowercase)
+}
+
+/// Case-insensitive equality.
+fn eq_fold(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(b);
+    }
+    fold_chars(a).eq(fold_chars(b))
+}
+
+/// Case-insensitive `starts_with`.
+fn starts_with_fold(hay: &str, needle: &str) -> bool {
+    if hay.is_ascii() && needle.is_ascii() {
+        return hay.len() >= needle.len()
+            && hay.as_bytes()[..needle.len()].eq_ignore_ascii_case(needle.as_bytes());
+    }
+    let mut hay = fold_chars(hay);
+    for n in fold_chars(needle) {
+        match hay.next() {
+            Some(c) if c == n => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Case-insensitive `contains`.
+fn contains_fold(hay: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if hay.is_ascii() && needle.is_ascii() {
+        let (h, n) = (hay.as_bytes(), needle.as_bytes());
+        return h.len() >= n.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
+    // Non-ASCII identifiers are rare enough to fold eagerly.
+    let h: Vec<char> = fold_chars(hay).collect();
+    let n: Vec<char> = fold_chars(needle).collect();
+    h.len() >= n.len() && h.windows(n.len()).any(|w| w == n.as_slice())
+}
+
+/// Case-insensitive subsequence, anchored at the first character.
+fn subsequence_fold(hay: &str, needle: &str) -> bool {
+    let mut chars = fold_chars(hay);
     let mut first = true;
-    for n in needle_lower.chars() {
+    for n in fold_chars(needle) {
         loop {
             match chars.next() {
                 Some(c) if c == n => break,
-                Some(_) if first => return None,
+                Some(_) if first => return false,
                 Some(_) => continue,
-                None => return None,
+                None => return false,
             }
         }
         first = false;
     }
-    Some(20)
+    true
+}
+
+/// Append `name` with `::`, `.`, `#` and `->` all written as `::`.
+fn push_normalized(out: &mut String, name: &str) {
+    let bytes = name.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b':' if bytes.get(i + 1) == Some(&b':') => {
+                out.push_str("::");
+                i += 2;
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'>') => {
+                out.push_str("::");
+                i += 2;
+            }
+            b'.' | b'#' => {
+                out.push_str("::");
+                i += 1;
+            }
+            _ => {
+                let start = i;
+                while i < bytes.len()
+                    && !matches!(bytes[i], b'.' | b'#')
+                    && !(bytes[i] == b':' && bytes.get(i + 1) == Some(&b':'))
+                    && !(bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'>'))
+                {
+                    i += 1;
+                }
+                out.push_str(&name[start..i]);
+            }
+        }
+    }
 }
 
 /// Is `path` inside directory (or equal to file) `prefix`, on a segment
@@ -4291,6 +4404,107 @@ public class Svc {
             Some("src/main/java/com/x/model/User.java")
         );
         assert_eq!(graph.find_importers("internal/store/store.go").len(), 1);
+    }
+
+    #[test]
+    fn match_score_tiers_are_ordered() {
+        // exact > case-insensitive > member suffix > prefix > substring > fuzzy
+        assert_eq!(match_score("open", "open"), Some(100));
+        assert_eq!(match_score("Open", "open"), Some(90));
+        assert_eq!(match_score("Store::open", "open"), Some(85));
+        assert_eq!(match_score("open_file", "open"), Some(70));
+        assert_eq!(match_score("reopen_file", "open"), Some(50));
+        assert_eq!(match_score("open_file", "opf"), Some(20));
+        assert_eq!(match_score("get_symbol_outline", "gso"), Some(20));
+        assert_eq!(match_score("close", "open"), None);
+        assert_eq!(match_score("get_symbol_outline", "symbol"), Some(50));
+        // The subsequence tier is anchored at the first character: a needle
+        // that starts mid-name is not a fuzzy match.
+        assert_eq!(match_score("get_symbol_outline", "so"), None);
+        assert_eq!(match_score("xget_symbol", "gs"), None);
+        // `::` before the needle is required for the member-suffix tier.
+        assert_eq!(match_score("reopen", "open"), Some(50));
+    }
+
+    #[test]
+    fn case_folding_helpers_handle_ascii_and_unicode() {
+        assert!(eq_fold("Store", "store"));
+        assert!(!eq_fold("Store", "stores"));
+        assert!(eq_fold("ÄRGER", "ärger"), "non-ASCII equality folds");
+        assert!(starts_with_fold("StoreOpen", "store"));
+        assert!(starts_with_fold("Ärgerlich", "ärger"));
+        assert!(!starts_with_fold("Store", "storeopen"));
+        assert!(contains_fold("reOpenFile", "openfile"));
+        assert!(contains_fold("vorÄrger", "ärger"));
+        assert!(!contains_fold("open", "openfile"));
+        assert!(contains_fold("anything", ""));
+        assert!(subsequence_fold("get_symbol_outline", "GSO"));
+        assert!(!subsequence_fold("get_symbol_outline", "xso"));
+    }
+
+    #[test]
+    fn push_normalized_unifies_every_separator() {
+        let mut out = String::new();
+        push_normalized(&mut out, "a.b");
+        out.push('|');
+        push_normalized(&mut out, "a::b");
+        out.push('|');
+        push_normalized(&mut out, "a#b");
+        out.push('|');
+        push_normalized(&mut out, "a->b");
+        out.push('|');
+        push_normalized(&mut out, "plain");
+        assert_eq!(out, "a::b|a::b|a::b|a::b|plain");
+    }
+
+    #[test]
+    fn qualified_search_matches_members_across_separators() {
+        let graph = graph_of(&[
+            (
+                "src/store.rs",
+                "pub struct Store;
+impl Store { pub fn open(&self) {} }
+pub fn open() {}
+",
+            ),
+            (
+                "app/service.py",
+                "class Service:
+    def run(self):
+        pass
+",
+            ),
+        ]);
+        // Rust members are written `Store::open`; `.` must find them too.
+        for query in ["Store::open", "Store.open", "store::open"] {
+            let hits = graph.find_symbols(&SymbolQuery {
+                text: query,
+                limit: 5,
+                ..Default::default()
+            });
+            let top = hits.first().expect("qualified query matches");
+            assert_eq!(top.0.name, "open", "{query}");
+            assert_eq!(top.0.parent.as_deref(), Some("Store"), "{query}");
+        }
+        // Python members are written `Service.run`; `::` must find them too.
+        for query in ["Service.run", "Service::run"] {
+            let hits = graph.find_symbols(&SymbolQuery {
+                text: query,
+                limit: 5,
+                ..Default::default()
+            });
+            assert_eq!(hits.first().expect("hit").0.name, "run", "{query}");
+        }
+        // A qualified query never matches a free function of the same name.
+        let hits = graph.find_symbols(&SymbolQuery {
+            text: "Store::open",
+            limit: 10,
+            ..Default::default()
+        });
+        assert!(
+            hits.iter().all(|(s, _)| s.parent.is_some()),
+            "free functions must not match a qualified query"
+        );
     }
 
     #[test]
