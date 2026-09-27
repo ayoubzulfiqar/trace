@@ -24,6 +24,7 @@ pub enum Lang {
     Cpp,
     CSharp,
     Ruby,
+    Php,
 }
 
 /// One row of the registry.
@@ -68,6 +69,8 @@ const SPECS: &[Spec] = &[
     Spec { lang: Lang::Ruby, name: "Ruby", exts: &["rb", "rake", "gemspec"],
            filenames: &["Rakefile", "Gemfile", "Guardfile", "Capfile", "Vagrantfile", "Podfile", "Brewfile"],
            sep: "#", grammar: || tree_sitter_ruby::LANGUAGE.into() },
+    Spec { lang: Lang::Php, name: "PHP", exts: &["php", "phtml"], filenames: &[], sep: "::",
+           grammar: || tree_sitter_php::LANGUAGE_PHP.into() },
 ];
 
 /// Every supported language, in display order.
@@ -83,6 +86,7 @@ pub const ALL: &[Lang] = &[
     Lang::Cpp,
     Lang::CSharp,
     Lang::Ruby,
+    Lang::Php,
 ];
 
 impl Lang {

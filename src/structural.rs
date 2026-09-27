@@ -593,6 +593,7 @@ impl<'a> Extractor<'a> {
                         Lang::C | Lang::Cpp => self.visit_c(node, &mut q),
                         Lang::CSharp => self.visit_cs(node, &mut q),
                         Lang::Ruby => self.visit_ruby(node, &mut q),
+                        Lang::Php => self.visit_php(node, &mut q),
                     }
                     stack.extend(scheduled.drain(..).rev());
                 }
@@ -1973,6 +1974,303 @@ impl<'a> Extractor<'a> {
             }
         }
         Some(self.text(ty).to_string())
+    }
+
+    // ── PHP ────────────────────────────────────────────────────────────────
+
+    fn visit_php<'t>(&mut self, node: Node<'t>, q: &mut Queue<'_, 't>) {
+        match node.kind() {
+            "namespace_definition" => {
+                let Some(name_node) = node.child_by_field_name("name") else {
+                    q.children(node);
+                    return;
+                };
+                let name = compact_expr(self.text(name_node));
+                self.push_symbol(
+                    node,
+                    name_node,
+                    &name,
+                    SymbolKind::Module,
+                    true,
+                    Some(name_node.end_byte()),
+                );
+                self.push_scope(&name, ScopeKind::Module, Container::Plain, true);
+                // `namespace App;` with no block covers the rest of the file,
+                // so that scope deliberately outlives this node.
+                if let Some(body) = node.child_by_field_name("body") {
+                    q.visit(body);
+                    q.pop_scope();
+                }
+            }
+            "namespace_use_declaration" => self.php_use(node),
+            "require_expression"
+            | "require_once_expression"
+            | "include_expression"
+            | "include_once_expression" => {
+                // `require __DIR__ . '/boot.php'` — take the literal part.
+                let text = self.text(node);
+                if let Some(path) = php_literal_path(text) {
+                    self.push_import(node, &path, Vec::new());
+                }
+            }
+            "class_declaration"
+            | "interface_declaration"
+            | "trait_declaration"
+            | "enum_declaration" => {
+                let Some(name_node) = node.child_by_field_name("name") else {
+                    return;
+                };
+                let name = self.text(name_node);
+                let (kind, container) = match node.kind() {
+                    "interface_declaration" => (SymbolKind::Interface, Container::Interface),
+                    "trait_declaration" => (SymbolKind::Trait, Container::Plain),
+                    "enum_declaration" => (SymbolKind::Enum, Container::Plain),
+                    _ => (SymbolKind::Class, Container::Plain),
+                };
+                self.push_symbol(node, name_node, name, kind, true, self.first_brace(node));
+                let prefix = self.php_class_route_prefix(node);
+                self.push_scope(name, ScopeKind::Type, container, true);
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.route_prefix = prefix;
+                }
+                q.body_of(node);
+                q.pop_scope();
+            }
+            "method_declaration" | "function_definition" | "function_static_declaration" => {
+                let Some(name_node) = node.child_by_field_name("name") else {
+                    return;
+                };
+                let name = self.text(name_node);
+                let kind = if self.in_type_scope() {
+                    SymbolKind::Method
+                } else {
+                    SymbolKind::Function
+                };
+                let end = node
+                    .child_by_field_name("return_type")
+                    .or_else(|| node.child_by_field_name("parameters"))
+                    .map(|n| n.end_byte());
+                self.push_symbol(node, name_node, name, kind, self.php_is_public(node), end);
+                self.php_routes(node, name);
+                let caller = self.caller_name(name);
+                self.enter_callable(caller, q, |q| q.body_of(node));
+            }
+            "property_declaration" => {
+                let exported = self.php_is_public(node);
+                let mut elements = Vec::new();
+                collect_kinds(node, &["property_element"], 1, &mut elements);
+                for element in elements {
+                    let Some(variable) = element.named_child(0) else {
+                        continue;
+                    };
+                    let name = self.text(variable).trim_start_matches('$');
+                    self.push_symbol(
+                        node,
+                        variable,
+                        name,
+                        SymbolKind::Variable,
+                        exported,
+                        Some(element.end_byte()),
+                    );
+                }
+            }
+            "const_declaration" | "enum_case" => {
+                let exported = self.php_is_public(node);
+                let mut elements = Vec::new();
+                collect_kinds(node, &["const_element"], 1, &mut elements);
+                if elements.is_empty() {
+                    // An enum case carries its name directly.
+                    if let Some(name_node) = node.child_by_field_name("name") {
+                        let name = self.text(name_node);
+                        self.push_symbol(
+                            node,
+                            name_node,
+                            name,
+                            SymbolKind::Constant,
+                            true,
+                            Some(node.end_byte()),
+                        );
+                    }
+                    return;
+                }
+                for element in elements {
+                    let Some(name_node) = element.named_child(0) else {
+                        continue;
+                    };
+                    let name = self.text(name_node);
+                    self.push_symbol(
+                        node,
+                        name_node,
+                        name,
+                        SymbolKind::Constant,
+                        exported,
+                        Some(element.end_byte()),
+                    );
+                }
+            }
+            "function_call_expression" => {
+                if let Some(function) = node.child_by_field_name("function") {
+                    let name = compact_expr(self.text(function));
+                    let (scope, simple) = match name.rsplit_once('\\') {
+                        Some((scope, simple)) => (Some(scope.to_string()), simple.to_string()),
+                        None => (None, name),
+                    };
+                    self.push_call(node, &simple, scope.as_deref());
+                    // `require`-style calls are not function calls.
+                    if matches!(simple.as_str(), "define") {
+                        if let Some(path) = self.php_first_string(node) {
+                            self.push_symbol(
+                                node,
+                                function,
+                                &path,
+                                SymbolKind::Constant,
+                                true,
+                                Some(node.end_byte()),
+                            );
+                        }
+                    }
+                }
+                q.children(node);
+            }
+            "member_call_expression" | "nullsafe_member_call_expression" => {
+                if let Some(name) = self.field_text(node, "name") {
+                    let object = self.field_text(node, "object").map(compact_expr);
+                    self.push_call(node, name, object.as_deref());
+                }
+                q.children(node);
+            }
+            "scoped_call_expression" => {
+                if let Some(name) = self.field_text(node, "name") {
+                    let scope = self.field_text(node, "scope").map(compact_expr);
+                    self.push_call(node, name, scope.as_deref());
+                }
+                q.children(node);
+            }
+            "object_creation_expression" => {
+                let mut cursor = node.walk();
+                let class = node
+                    .named_children(&mut cursor)
+                    .find(|c| matches!(c.kind(), "name" | "qualified_name"));
+                if let Some(class) = class {
+                    let text = compact_expr(self.text(class));
+                    let simple = text.rsplit('\\').next().unwrap_or(&text).to_string();
+                    self.push_call(node, &simple, Some("new"));
+                }
+                q.children(node);
+            }
+            "comment" | "string" | "encapsed_string" | "heredoc" | "shell_command_expression" => {}
+            _ => q.children(node),
+        }
+    }
+
+    /// `use App\Models\User;`, `use App\Services\{Mailer, Billing};`,
+    /// `use App\Models\User as U;`
+    fn php_use(&mut self, node: Node) {
+        let mut cursor = node.walk();
+        let children: Vec<Node> = node.named_children(&mut cursor).collect();
+        let group_prefix = children
+            .iter()
+            .find(|c| c.kind() == "namespace_name")
+            .map(|c| compact_expr(self.text(*c)));
+        let mut clauses = Vec::new();
+        collect_kinds(node, &["namespace_use_clause"], 2, &mut clauses);
+        for clause in clauses {
+            // `use A\\B as C` puts the local name in an `alias` field.
+            let alias_node = clause.child_by_field_name("alias");
+            let mut inner = clause.walk();
+            let target = clause
+                .named_children(&mut inner)
+                .filter(|c| matches!(c.kind(), "qualified_name" | "name"))
+                .find(|c| Some(c.id()) != alias_node.map(|a| a.id()))
+                .map(|c| compact_expr(self.text(c)));
+            let Some(target) = target else { continue };
+            let full = match &group_prefix {
+                Some(prefix) if !target.starts_with(prefix.as_str()) => {
+                    format!("{prefix}\\{target}")
+                }
+                _ => target.clone(),
+            };
+            let local = alias_node
+                .map(|a| self.text(a).to_string())
+                .unwrap_or_else(|| full.rsplit('\\').next().unwrap_or(&full).to_string());
+            self.push_import_bound(node, &full, Vec::new(), vec![(local, full.clone())]);
+        }
+    }
+
+    fn php_first_string(&self, call: Node) -> Option<String> {
+        let args = call.child_by_field_name("arguments")?;
+        let mut cursor = args.walk();
+        for arg in args.named_children(&mut cursor) {
+            let text = self.text(arg).trim();
+            if text.starts_with('\'') || text.starts_with('"') {
+                return Some(string_literal_value(text));
+            }
+            if let Some(inner) = arg.named_child(0) {
+                let text = self.text(inner).trim();
+                if text.starts_with('\'') || text.starts_with('"') {
+                    return Some(string_literal_value(text));
+                }
+            }
+        }
+        None
+    }
+
+    /// PHP members default to public.
+    fn php_is_public(&self, node: Node) -> bool {
+        let mut cursor = node.walk();
+        let visibility = node
+            .named_children(&mut cursor)
+            .find(|c| c.kind() == "visibility_modifier")
+            .map(|c| self.text(c).to_string());
+        match visibility {
+            Some(modifier) => modifier == "public",
+            None => true,
+        }
+    }
+
+    /// Symfony puts a route prefix on the controller class:
+    /// `#[Route('/api/users')]`.
+    fn php_class_route_prefix(&self, node: Node) -> Option<String> {
+        let mut cursor = node.walk();
+        let attributes: Vec<Node> = node
+            .named_children(&mut cursor)
+            .filter(|c| c.kind() == "attribute_list")
+            .collect();
+        for list in attributes {
+            let text = self.text(list);
+            if let Some(route) = php_attribute_route(text) {
+                return Some(route.1);
+            }
+        }
+        None
+    }
+
+    /// Symfony attribute routing: `#[Route('/users/{id}', methods: ['GET'])]`.
+    fn php_routes(&mut self, method: Node, name: &str) {
+        let prefix = self
+            .scopes
+            .last()
+            .and_then(|s| s.route_prefix.clone())
+            .unwrap_or_default();
+        let mut cursor = method.walk();
+        let lists: Vec<Node> = method
+            .named_children(&mut cursor)
+            .filter(|c| c.kind() == "attribute_list")
+            .collect();
+        for list in lists {
+            let Some((verbs, path)) = php_attribute_route(self.text(list)) else {
+                continue;
+            };
+            for verb in verbs {
+                self.facts.routes.push(Route {
+                    method: verb,
+                    path: join_route(&prefix, &path),
+                    handler: self.qualify(name),
+                    file: Arc::clone(&self.path),
+                    line: method.start_position().row + 1,
+                });
+            }
+        }
     }
 
     // ── Ruby ───────────────────────────────────────────────────────────────
@@ -3367,6 +3665,8 @@ fn extract_routes(lang: Lang, rel: &Arc<str>, text: &str, routes: &mut Vec<Route
         Lang::Python => python_routes(rel, text, routes, &lines),
         Lang::Go => go_routes(rel, text, routes, &lines),
         Lang::Ruby => ruby_routes(rel, text, routes, &lines),
+        // Symfony attribute routes come from the AST walk; these are Laravel's.
+        Lang::Php => php_routes_text(rel, text, routes, &lines),
         // Java and C# routes come from attributes during the AST walk; C and
         // C++ have no dominant framework convention to key on.
         Lang::Java | Lang::CSharp | Lang::C | Lang::Cpp => {}
@@ -3714,6 +4014,124 @@ fn strip_line_comment(line: &str, marker: u8) -> &str {
         i += 1;
     }
     line
+}
+
+/// The literal part of a `require`/`include` expression: the quoted string,
+/// with a `__DIR__ .` prefix dropped.
+fn php_literal_path(text: &str) -> Option<String> {
+    let path = php_first_quoted(text)?;
+    let path = path.trim_start_matches('/');
+    (!path.is_empty()).then(|| path.to_string())
+}
+
+/// The first quoted string in `text`, which may be empty — a Symfony route of
+/// `''` means the class prefix itself.
+fn php_first_quoted(text: &str) -> Option<&str> {
+    let start = text.find(['\'', '"'])?;
+    let quote = text.as_bytes()[start];
+    let rest = &text[start + 1..];
+    let end = rest.find(quote as char)?;
+    Some(&rest[..end])
+}
+
+/// `#[Route('/users/{id}', methods: ['GET', 'POST'])]` → (verbs, path).
+fn php_attribute_route(text: &str) -> Option<(Vec<String>, String)> {
+    let after = text.split_once("Route(")?.1;
+    let path = php_first_quoted(after)?.to_string();
+    let verbs: Vec<String> = match after.split_once("methods:") {
+        Some((_, rest)) => rest
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .split(',')
+            .filter_map(|v| {
+                let v = v.trim().trim_matches(|c| c == '[' || c == '\'' || c == '"');
+                (!v.is_empty()).then(|| v.to_ascii_uppercase())
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    Some((
+        if verbs.is_empty() {
+            vec!["ANY".to_string()]
+        } else {
+            verbs
+        },
+        path,
+    ))
+}
+
+/// Laravel: `Route::get('/users', [UserController::class, 'index'])`, including
+/// the chained forms (`Route::middleware('auth')->get(...)`) and routes nested
+/// inside a `Route::prefix(...)->group(...)`.
+fn php_routes_text(rel: &Arc<str>, text: &str, routes: &mut Vec<Route>, lines: &LazyLines) {
+    const VERBS: &[&str] = &[
+        "get", "post", "put", "patch", "delete", "options", "any", "match",
+    ];
+    static CALL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(\w+)\s*\(\s*['"]([^'"]*)['"]\s*(?:,\s*(\[[^\]]*\]|['"][^'"]*['"]))?"#)
+            .expect("valid regex")
+    });
+    const MARKER: &str = "Route::";
+    for (at, _) in text.match_indices(MARKER) {
+        let after = at + MARKER.len();
+        let rest = &text[after..];
+        // One statement's worth: a chain can carry the verb several calls in,
+        // and a nested `Route::` is handled by its own match.
+        let stop = rest
+            .find(';')
+            .unwrap_or(rest.len())
+            .min(rest.find(MARKER).unwrap_or(rest.len()));
+        for capture in CALL.captures_iter(&rest[..stop]) {
+            let verb = capture.get(1).map(|m| m.as_str()).unwrap_or_default();
+            if !VERBS.contains(&verb) {
+                continue;
+            }
+            let path = capture.get(2).map(|m| m.as_str()).unwrap_or_default();
+            let handler = capture
+                .get(3)
+                .map(|m| php_route_handler(m.as_str()))
+                .unwrap_or_default();
+            let whole = capture.get(0).expect("group 0 always matches");
+            push_route(
+                routes,
+                rel,
+                &verb.to_ascii_uppercase(),
+                path,
+                &handler,
+                lines.line(after + whole.start()),
+            );
+        }
+    }
+}
+
+/// `[UserController::class, 'index']` → `UserController@index`;
+/// `'UserController@store'` → itself.
+fn php_route_handler(raw: &str) -> String {
+    let raw = raw.trim();
+    if let Some(inner) = raw.strip_prefix('[') {
+        let inner = inner.trim_end_matches(']');
+        let mut parts = inner.split(',');
+        let class = parts
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches("::class")
+            .rsplit('\\')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let action = parts
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches(|c| c == '\'' || c == '"');
+        if action.is_empty() {
+            return class;
+        }
+        return format!("{class}@{action}");
+    }
+    raw.trim_matches(|c| c == '\'' || c == '"').to_string()
 }
 
 /// Rails and Sinatra: `get "/users", to: "users#index"`, `resources :orders`,
@@ -4825,6 +5243,7 @@ impl<'g> Resolver<'g> {
             Lang::C | Lang::Cpp => self.resolve_c(&imp.from_file, &imp.to_module),
             Lang::CSharp => self.resolve_dotted(&imp.to_module, &["cs"]),
             Lang::Ruby => self.resolve_ruby(&imp.from_file, &imp.to_module),
+            Lang::Php => self.resolve_php(&imp.from_file, &imp.to_module),
         }
     }
 
@@ -5058,6 +5477,23 @@ impl<'g> Resolver<'g> {
                 format!("{base}/{}.rb", base.rsplit('/').next().unwrap_or(&base)),
             ]
         }))
+    }
+
+    /// `use App\Models\User` follows the PSR-4 convention: the namespace maps
+    /// to a directory under a source root. A `require` names a path instead.
+    fn resolve_php(&self, from: &str, spec: &str) -> Option<String> {
+        if spec.is_empty() {
+            return None;
+        }
+        if spec.ends_with(".php") {
+            let relative = resolve_relative(parent_dir(from), spec);
+            return self.first_existing(
+                relative
+                    .into_iter()
+                    .chain([spec.to_string(), join_path(parent_dir(from), spec)]),
+            );
+        }
+        self.resolve_dotted(&spec.replace('\\', "."), &["php"])
     }
 
     /// `#include "a/b.h"`: relative to the including file first, then the
@@ -5539,6 +5975,219 @@ public class Svc {
         assert_eq!(route("GET", "/api/users/{id}").unwrap().handler, "Svc.get");
         assert!(route("POST", "/api/users").is_some());
         assert!(route("PUT", "/api/legacy").is_some());
+    }
+
+    // ── PHP ──
+
+    #[test]
+    fn php_namespaces_classes_members_and_uses() {
+        let code = r#"<?php
+namespace App\Http;
+
+use App\Models\User;
+use App\Services\{Mailer, Billing};
+use App\Support\Str as S;
+require_once __DIR__ . '/../bootstrap.php';
+
+const VERSION = '1.0';
+
+interface Handler {
+    public function handle();
+}
+
+trait Loggable {
+    public function log($message) {}
+}
+
+abstract class Controller implements Handler {
+    const MAX = 10;
+    private User $user;
+    protected $cache;
+
+    public function handle() {
+        return $this->user->name();
+    }
+
+    public static function make(): static {
+        return new static();
+    }
+
+    private function audit() {
+        Logger::write('x');
+    }
+}
+
+function helper(int $a): int {
+    return $a;
+}
+"#;
+        let facts = extract_with_lang("app/Http/Controller.php", Lang::Php, code);
+        assert_eq!(facts.language, Some(Lang::Php));
+
+        assert_eq!(sym(&facts, "App\\Http").kind, SymbolKind::Module);
+        assert_eq!(sym(&facts, "Handler").kind, SymbolKind::Interface);
+        assert_eq!(sym(&facts, "Loggable").kind, SymbolKind::Trait);
+        assert_eq!(sym(&facts, "Controller").kind, SymbolKind::Class);
+        assert_eq!(sym(&facts, "VERSION").kind, SymbolKind::Constant);
+        assert_eq!(sym(&facts, "MAX").kind, SymbolKind::Constant);
+        assert_eq!(sym(&facts, "user").kind, SymbolKind::Variable);
+        assert_eq!(sym(&facts, "helper").kind, SymbolKind::Function);
+        // `handle` is declared twice: on the interface and on the class.
+        let handlers: Vec<(&str, SymbolKind)> = facts
+            .symbols
+            .iter()
+            .filter(|s| s.name == "handle")
+            .map(|s| (s.parent.as_deref().unwrap_or(""), s.kind))
+            .collect();
+        assert_eq!(
+            handlers,
+            vec![
+                ("App\\Http::Handler", SymbolKind::Method),
+                ("App\\Http::Controller", SymbolKind::Method),
+            ]
+        );
+
+        // PHP members default to public; private and protected do not.
+        assert!(facts
+            .symbols
+            .iter()
+            .all(|s| s.name != "handle" || s.exported));
+        assert!(!sym(&facts, "audit").exported);
+        assert!(!sym(&facts, "user").exported);
+        assert!(!sym(&facts, "cache").exported);
+
+        let imports: Vec<(&str, Vec<&str>)> = facts
+            .imports
+            .iter()
+            .map(|i| {
+                (
+                    i.to_module.as_str(),
+                    i.bindings.iter().map(|(l, _)| l.as_str()).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            imports,
+            vec![
+                ("App\\Models\\User", vec!["User"]),
+                ("App\\Services\\Mailer", vec!["Mailer"]),
+                ("App\\Services\\Billing", vec!["Billing"]),
+                ("App\\Support\\Str", vec!["S"]),
+                ("../bootstrap.php", vec![]),
+            ],
+            "a group use expands, and an alias binds the name it introduces"
+        );
+
+        assert!(has_call(&facts, "App\\Http::Controller::handle", "name"));
+        assert!(has_call(&facts, "App\\Http::Controller::audit", "write"));
+        let write = facts
+            .call_edges
+            .iter()
+            .find(|e| e.callee == "write")
+            .expect("static call");
+        assert_eq!(write.qualifier.as_deref(), Some("Logger"));
+    }
+
+    #[test]
+    fn laravel_and_symfony_routes() {
+        let laravel = extract_with_lang(
+            "routes/web.php",
+            Lang::Php,
+            r#"<?php
+Route::get('/users', [UserController::class, 'index']);
+Route::post('/users', 'UserController@store');
+Route::delete('/users/{id}', function ($id) { return $id; });
+Route::middleware('auth')->get('/profile', [ProfileController::class, 'show']);
+"#,
+        );
+        let routes: Vec<(&str, &str, &str)> = laravel
+            .routes
+            .iter()
+            .map(|r| (r.method.as_str(), r.path.as_str(), r.handler.as_str()))
+            .collect();
+        assert_eq!(
+            routes,
+            vec![
+                ("GET", "/users", "UserController@index"),
+                ("POST", "/users", "UserController@store"),
+                ("DELETE", "/users/{id}", ""),
+                ("GET", "/profile", "ProfileController@show"),
+            ]
+        );
+
+        let symfony = extract_with_lang(
+            "src/Controller/UserController.php",
+            Lang::Php,
+            r#"<?php
+namespace App\Controller;
+
+#[Route('/api/users')]
+class UserController
+{
+    #[Route('/{id}', methods: ['GET', 'HEAD'])]
+    public function show(int $id) {}
+
+    #[Route('', methods: ['POST'])]
+    public function create() {}
+}
+"#,
+        );
+        let routes: Vec<(&str, &str, &str)> = symfony
+            .routes
+            .iter()
+            .map(|r| (r.method.as_str(), r.path.as_str(), r.handler.as_str()))
+            .collect();
+        assert_eq!(
+            routes,
+            vec![
+                (
+                    "GET",
+                    "/api/users/{id}",
+                    "App\\Controller::UserController::show"
+                ),
+                (
+                    "HEAD",
+                    "/api/users/{id}",
+                    "App\\Controller::UserController::show"
+                ),
+                (
+                    "POST",
+                    "/api/users",
+                    "App\\Controller::UserController::create"
+                ),
+            ],
+            "the class attribute prefixes each method's route"
+        );
+    }
+
+    #[test]
+    fn php_uses_resolve_through_psr4_layout() {
+        let graph = graph_of(&[
+            (
+                "app/Http/Controller.php",
+                "<?php\nuse App\\Models\\User;\nuse Illuminate\\Support\\Str;\nrequire_once 'bootstrap.php';\n",
+            ),
+            ("app/Models/User.php", "<?php\nnamespace App\\Models;\nclass User {}\n"),
+            ("bootstrap.php", "<?php\n"),
+        ]);
+        let resolver = Resolver::new(&graph);
+        let resolved: Vec<Option<String>> = graph
+            .file("app/Http/Controller.php")
+            .expect("indexed")
+            .facts
+            .imports
+            .iter()
+            .map(|i| resolver.resolve(i))
+            .collect();
+        assert_eq!(
+            resolved,
+            vec![
+                Some("app/Models/User.php".to_string()),
+                None,
+                Some("bootstrap.php".to_string()),
+            ],
+            "a vendor namespace resolves to nothing"
+        );
     }
 
     // ── Ruby ──
