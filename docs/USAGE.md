@@ -121,11 +121,11 @@ Then ask your agent something that needs the index, such as *"use trace to find 
 
 A good session with trace looks like this. Your agent does the calling; you just ask for the work.
 
-1. **Recover context.** `get_recent_history` tells the agent what earlier sessions changed and what was left open.
+1. **Recover context.** `trace_checkpoint` (`action: "resume"`) checks `.trace/checkpoint.json` and uncommitted git edits from an interrupted run; `get_recent_history` shows earlier completed sessions.
 2. **Find the code.** `find_symbol`, `get_symbol_outline`, `find_callers` and `get_imports` locate the right place without reading whole files.
 3. **Check the ground rules.** `search_decisions` explains why the area looks the way it does. `eval_plan` checks the files about to change against your rules.
-4. **Do the work.** The agent edits files. The index notices by itself; there is nothing to rescan.
-5. **Write it down.** `record_decision` captures a significant choice. `record_session` records what happened, so tomorrow's session starts informed.
+4. **Do the work & checkpoint incrementally.** Edit files and call `trace_checkpoint` (`action: "save"`) after each file edit or test run. The index notices edits by itself.
+5. **Write it down.** `record_decision` captures a significant choice. `trace_checkpoint` (`action: "complete"`) archives the finished milestone into permanent history and clears the active checkpoint (or `record_session` for standalone work).
 
 You can make this the default behaviour by adding a short note to your project's agent instructions — see [telling agents to use trace](agents.md#6-telling-agents-to-use-trace).
 
