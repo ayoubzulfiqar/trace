@@ -20,7 +20,7 @@ curl -fsSL https://raw.githubusercontent.com/ayoubzulfiqar/trace/main/install.sh
 cd ~/code/my-app && trace status
 ```
 
-The installer sets up your agents for you. Restart the agent and it has 16 new
+The installer sets up your agents for you. Restart the agent and it has 17 new
 tools. That's it — there is nothing to configure and no index to build by hand.
 
 ## What it gives an agent
@@ -55,9 +55,12 @@ so it finds a legal way instead. The same check runs in CI as `trace check`.
 See [Architectural rules](docs/rules.md).
 
 **3. A memory.** `record_decision` writes an ADR into your repository so "why is
-it like this?" has an answer next month. `record_session` logs what was done and
-what is unfinished, so the next session starts informed instead of starting
-over. See [Decisions](docs/decisions.md) and [Session memory](docs/memory.md).
+it like this?" has an answer next month. `trace_checkpoint` keeps volatile
+in-flight progress in `.trace/checkpoint.json` (and reconciles uncommitted git
+changes on `resume`) so another agent can take over seamlessly after a rate
+limit or lockout. `record_session` logs what was done and what is unfinished,
+so the next session starts informed instead of starting over. See
+[Decisions](docs/decisions.md) and [Session memory](docs/memory.md).
 
 ## Speed
 
@@ -106,14 +109,14 @@ HTTP routes are read from the frameworks that dominate each one — Axum, Expres
 NestJS, Next.js, FastAPI, Flask, Django, Gin, Spring, ASP.NET, Rails, Laravel,
 Symfony, Phoenix, Vapor and more. Full table: [How it works](docs/concepts.md#5-supported-languages).
 
-## The 16 tools
+## The 17 tools
 
 | Group | Tools |
 |---|---|
 | Find code | `get_symbol_outline` `find_symbol` `find_callers` `find_callees` `get_imports` `find_importers` `list_routes` |
 | Check rules | `eval_plan` `list_rules` |
 | Decisions | `search_decisions` `record_decision` |
-| Memory | `record_session` `get_recent_history` `get_file_history` |
+| Memory | `trace_checkpoint` `record_session` `get_recent_history` `get_file_history` |
 | Index | `scan_incremental` `scan_repo` |
 
 Arguments, real responses and when to use each: [Tool reference](docs/tools.md).
