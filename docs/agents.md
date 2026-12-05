@@ -145,7 +145,10 @@ Every setting is optional except `command` and `args`. The [environment variable
 trace speaks JSON-RPC 2.0 over stdio — requests, notifications and batches — and
 negotiates the MCP protocol version with the client, accepting `2025-11-25`,
 `2025-06-18`, `2025-03-26` and `2024-11-05`. A client that asks for something
-else gets the newest of those.
+else gets the newest of those. In addition to its 20 tools, trace exposes live
+MCP resources (`trace://checkpoint`, `trace://rules`, `trace://routes`,
+`trace://overview`, `trace://decisions`) and workflow prompts (`resume-handoff`,
+`plan-change`, `architecture-audit`).
 
 To check the server outside an agent:
 
