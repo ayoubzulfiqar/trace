@@ -9,8 +9,10 @@
 //! blocks every plan with a `config_error` instead of silently allowing it.
 
 use crate::root::resolve_in_root;
+use crate::scan;
 use crate::structural::{
-    extract_file, module_matches, normalize_qualified, split_qualified, FileFacts, MAX_FILE_BYTES,
+    extract_file, module_matches, normalize_qualified, split_qualified, FileFacts, Resolver,
+    StructuralGraph, MAX_FILE_BYTES,
 };
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use regex::Regex;
@@ -59,6 +61,23 @@ pub struct ArchitecturalRule {
     /// sources, applied migrations).
     #[serde(default)]
     pub frozen: bool,
+    /// Glob(s) of files permitted to import files matching `target_path`. Any
+    /// file outside these globs (and outside `target_path`) importing a
+    /// target file violates this rule.
+    #[serde(default)]
+    pub allowed_importers: Vec<String>,
+    /// Maximum allowed line count for matching files.
+    #[serde(default)]
+    pub max_lines: Option<usize>,
+    /// Maximum allowed symbol count for matching files.
+    #[serde(default)]
+    pub max_symbols: Option<usize>,
+    /// Forbid circular imports involving matching files.
+    #[serde(default)]
+    pub forbid_cycles: bool,
+    /// Regex patterns forbidden inside matching file content.
+    #[serde(default)]
+    pub forbidden_patterns: Vec<String>,
     #[serde(default)]
     pub message: String,
     #[serde(default)]
@@ -122,6 +141,11 @@ pub enum ViolationKind {
     MissingImport,
     ForbiddenSymbol,
     FrozenPath,
+    UnauthorizedImporter,
+    MaxLinesExceeded,
+    MaxSymbolsExceeded,
+    ImportCycle,
+    ForbiddenPattern,
     ConfigError,
 }
 
@@ -312,9 +336,11 @@ struct CompiledRule<'r> {
     rule: &'r ArchitecturalRule,
     targets: GlobSet,
     excludes: GlobSet,
+    allowed_importers: Option<GlobSet>,
     forbidden_imports: Vec<(&'r str, Pattern)>,
     required_imports: Vec<(&'r str, Pattern)>,
     forbidden_symbols: Vec<(&'r str, Pattern)>,
+    forbidden_patterns: Vec<(&'r str, Regex)>,
 }
 
 fn build_globset(patterns: &[String]) -> Result<GlobSet, String> {
@@ -347,18 +373,41 @@ fn compile_patterns(raw: &[String]) -> Result<Vec<(&str, Pattern)>, String> {
 
 impl<'r> CompiledRule<'r> {
     fn compile(rule: &'r ArchitecturalRule) -> Result<Self, String> {
+        let allowed_importers = if rule.allowed_importers.is_empty() {
+            None
+        } else {
+            Some(build_globset(&rule.allowed_importers)?)
+        };
+        let forbidden_patterns = rule
+            .forbidden_patterns
+            .iter()
+            .map(|p| {
+                Regex::new(p)
+                    .map(|re| (p.as_str(), re))
+                    .map_err(|e| format!("invalid regex {p:?}: {e}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(CompiledRule {
             rule,
             targets: build_globset(&rule.target_path)?,
             excludes: build_globset(&rule.exclude_paths)?,
+            allowed_importers,
             forbidden_imports: compile_patterns(&rule.forbidden_imports)?,
             required_imports: compile_patterns(&rule.required_imports)?,
             forbidden_symbols: compile_patterns(&rule.forbidden_symbols)?,
+            forbidden_patterns,
         })
     }
 
     fn applies_to(&self, rel: &str) -> bool {
         self.targets.is_match(rel) && !self.excludes.is_match(rel)
+    }
+
+    fn importer_allowed(&self, importer_rel: &str) -> bool {
+        let Some(allowed) = &self.allowed_importers else {
+            return true;
+        };
+        self.applies_to(importer_rel) || allowed.is_match(importer_rel)
     }
 
     fn violation(
@@ -379,7 +428,13 @@ impl<'r> CompiledRule<'r> {
         }
     }
 
-    fn check(&self, rel: &str, facts: Option<&FileFacts>, out: &mut EvalResult) {
+    fn check(
+        &self,
+        rel: &str,
+        content: Option<&str>,
+        facts: Option<&FileFacts>,
+        out: &mut EvalResult,
+    ) {
         if !self.applies_to(rel) {
             return;
         }
@@ -391,9 +446,47 @@ impl<'r> CompiledRule<'r> {
                 format!("'{rel}' is frozen and must not be modified"),
             ));
         }
+        if let (Some(max_lines), Some(text)) = (self.rule.max_lines, content) {
+            let line_count = text.lines().count();
+            if line_count > max_lines {
+                out.push(self.violation(
+                    ViolationKind::MaxLinesExceeded,
+                    rel,
+                    Some(line_count),
+                    format!("file has {line_count} lines (limit {max_lines})"),
+                ));
+            }
+        }
+        if !self.forbidden_patterns.is_empty() {
+            if let Some(text) = content {
+                for (raw, re) in &self.forbidden_patterns {
+                    for (idx, line_text) in text.lines().enumerate() {
+                        if re.is_match(line_text) {
+                            out.push(self.violation(
+                                ViolationKind::ForbiddenPattern,
+                                rel,
+                                Some(idx + 1),
+                                format!("line matches forbidden pattern '{raw}'"),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         let Some(facts) = facts else {
             return;
         };
+        if let Some(max_symbols) = self.rule.max_symbols {
+            let sym_count = facts.symbols.len();
+            if sym_count > max_symbols {
+                out.push(self.violation(
+                    ViolationKind::MaxSymbolsExceeded,
+                    rel,
+                    None,
+                    format!("file defines {sym_count} symbols (limit {max_symbols})"),
+                ));
+            }
+        }
 
         for (raw, pattern) in &self.forbidden_imports {
             for imp in &facts.imports {
@@ -620,6 +713,11 @@ pub fn eval_plan(root: &Path, files: &[PlannedFile]) -> EvalResult {
         .filter_map(|r| CompiledRule::compile(r).ok())
         .collect();
 
+    let needs_graph = compiled
+        .iter()
+        .any(|c| c.allowed_importers.is_some() || c.rule.forbid_cycles);
+    let mut evaluated_files: Vec<(String, Option<String>, Option<FileFacts>)> = Vec::new();
+
     for planned in files {
         let resolved = match resolve_in_root(root, &planned.path) {
             Ok(r) => r,
@@ -634,7 +732,7 @@ pub fn eval_plan(root: &Path, files: &[PlannedFile]) -> EvalResult {
         let applicable: Vec<&CompiledRule> =
             compiled.iter().filter(|c| c.applies_to(&rel)).collect();
         result.files_evaluated += 1;
-        if applicable.is_empty() {
+        if applicable.is_empty() && !needs_graph {
             continue;
         }
         let content = match &planned.content {
@@ -661,11 +759,179 @@ pub fn eval_plan(root: &Path, files: &[PlannedFile]) -> EvalResult {
         };
         let facts = content.as_deref().map(|text| extract_file(&rel, text));
         for rule in applicable {
-            rule.check(&rel, facts.as_ref(), &mut result);
+            rule.check(&rel, content.as_deref(), facts.as_ref(), &mut result);
+        }
+        if needs_graph {
+            evaluated_files.push((rel, content, facts));
+        }
+    }
+
+    if needs_graph && !evaluated_files.is_empty() {
+        let mut graph = StructuralGraph::new();
+        for f in scan::collect_files(root).files {
+            if let Ok(text) = std::fs::read_to_string(&f.abs) {
+                graph.merge_file(&f.rel, extract_file(&f.rel, &text));
+            }
+        }
+        for (rel, _, facts) in &evaluated_files {
+            if let Some(f) = facts {
+                graph.merge_file(rel, f.clone());
+            }
+        }
+
+        // Check `allowed_importers` for every evaluated file.
+        let importer_rules: Vec<&CompiledRule> = compiled
+            .iter()
+            .filter(|c| c.allowed_importers.is_some())
+            .collect();
+        if !importer_rules.is_empty() {
+            let resolver = Resolver::new(&graph);
+            for (rel, _, facts) in &evaluated_files {
+                let Some(facts) = facts else { continue };
+                for imp in &facts.imports {
+                    let resolved_target = resolver.resolve(imp);
+                    for rule in &importer_rules {
+                        if rule.importer_allowed(rel) {
+                            continue;
+                        }
+                        let targets_protected = resolved_target
+                            .as_deref()
+                            .is_some_and(|t| rule.applies_to(t))
+                            || import_candidates(imp).iter().any(|c| rule.applies_to(c));
+                        if targets_protected {
+                            result.push(rule.violation(
+                                ViolationKind::UnauthorizedImporter,
+                                rel,
+                                Some(imp.line),
+                                format!(
+                                    "'{}' is not in allowed_importers for '{}' (imported '{}')",
+                                    rel,
+                                    rule.rule.id,
+                                    display_import(imp)
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Check `forbid_cycles` for every evaluated file participating in a cycle.
+        let cycle_rules: Vec<&CompiledRule> =
+            compiled.iter().filter(|c| c.rule.forbid_cycles).collect();
+        if !cycle_rules.is_empty() {
+            let cycles = graph.find_cycles();
+            for cycle in &cycles {
+                let cycle_desc = cycle.join(" -> ");
+                for (rel, _, _) in &evaluated_files {
+                    if cycle.iter().any(|node| node == rel) {
+                        for rule in &cycle_rules {
+                            if rule.applies_to(rel) {
+                                result.push(rule.violation(
+                                    ViolationKind::ImportCycle,
+                                    rel,
+                                    None,
+                                    format!("circular import detected: {cycle_desc}"),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     result.allowed = result.errors == 0;
     result
+}
+
+/// Inspect the project's structural import graph and propose a starter
+/// [`RulesConfig`] for repositories without rules yet.
+pub fn suggest_rules(root: &Path) -> RulesConfig {
+    let mut graph = StructuralGraph::new();
+    for f in scan::collect_files(root).files {
+        if let Ok(text) = std::fs::read_to_string(&f.abs) {
+            graph.merge_file(&f.rel, extract_file(&f.rel, &text));
+        }
+    }
+    let has_prefix = |prefixes: &[&str]| -> Option<String> {
+        for p in prefixes {
+            if graph.has_files_under(p) {
+                return Some(format!("{p}/**"));
+            }
+        }
+        None
+    };
+
+    let mut rules = Vec::new();
+    let api_dir = has_prefix(&[
+        "src/controllers",
+        "src/routes",
+        "src/handlers",
+        "src/api",
+        "controllers",
+        "routes",
+    ]);
+    let db_dir = has_prefix(&["src/db", "src/store", "src/repositories", "db", "store"]);
+    let svc_dir = has_prefix(&["src/services", "services"]);
+
+    if let (Some(api), Some(db)) = (api_dir, db_dir.clone()) {
+        rules.push(ArchitecturalRule {
+            id: "api-no-direct-db".into(),
+            target_path: vec![api],
+            exclude_paths: Vec::new(),
+            forbidden_imports: vec![db.trim_end_matches("/**").to_string()],
+            required_imports: Vec::new(),
+            forbidden_symbols: Vec::new(),
+            frozen: false,
+            allowed_importers: Vec::new(),
+            max_lines: None,
+            max_symbols: None,
+            forbid_cycles: false,
+            forbidden_patterns: Vec::new(),
+            message: "API handlers should go through the service layer instead of importing persistence directly.".into(),
+            severity: Severity::Warning,
+            tags: vec!["layering".into()],
+        });
+    }
+    if let (Some(db), Some(svc)) = (db_dir, svc_dir) {
+        rules.push(ArchitecturalRule {
+            id: "db-only-from-services".into(),
+            target_path: vec![db],
+            exclude_paths: Vec::new(),
+            forbidden_imports: Vec::new(),
+            required_imports: Vec::new(),
+            forbidden_symbols: Vec::new(),
+            frozen: false,
+            allowed_importers: vec![svc],
+            max_lines: None,
+            max_symbols: None,
+            forbid_cycles: false,
+            forbidden_patterns: Vec::new(),
+            message: "Persistence modules may only be imported by the service layer.".into(),
+            severity: Severity::Warning,
+            tags: vec!["layering".into()],
+        });
+    }
+    if rules.is_empty() && graph.file_count() > 0 {
+        rules.push(ArchitecturalRule {
+            id: "no-import-cycles".into(),
+            target_path: vec!["**".into()],
+            exclude_paths: Vec::new(),
+            forbidden_imports: Vec::new(),
+            required_imports: Vec::new(),
+            forbidden_symbols: Vec::new(),
+            frozen: false,
+            allowed_importers: Vec::new(),
+            max_lines: None,
+            max_symbols: None,
+            forbid_cycles: true,
+            forbidden_patterns: Vec::new(),
+            message: "Avoid circular module imports.".into(),
+            severity: Severity::Warning,
+            tags: vec!["hygiene".into()],
+        });
+    }
+    RulesConfig { rules }
 }
 
 /// Rules applying to `path` (all rules when `path` is `None`).
@@ -1158,5 +1424,84 @@ mod tests {
         assert_eq!(grouped[0].rules[0].id, "api");
         assert_eq!(grouped[1].file, "web/app.ts");
         assert_eq!(grouped[1].rules[0].id, "web");
+    }
+
+    #[test]
+    fn allowed_importers_limits_cycles_and_patterns_are_enforced() {
+        let dir = with_rules(
+            r#"{
+                "rules": [
+                    {
+                        "id": "db-only-services",
+                        "target_path": "src/db/**",
+                        "allowed_importers": ["src/services/**"],
+                        "message": "Only services may import db"
+                    },
+                    {
+                        "id": "size-and-pattern",
+                        "target_path": "src/**",
+                        "max_lines": 3,
+                        "max_symbols": 2,
+                        "forbid_cycles": true,
+                        "forbidden_patterns": ["\\.unwrap\\(\\)"]
+                    }
+                ]
+            }"#,
+        );
+        std::fs::create_dir_all(dir.path().join("src/db")).unwrap();
+        std::fs::create_dir_all(dir.path().join("src/services")).unwrap();
+        std::fs::create_dir_all(dir.path().join("src/controllers")).unwrap();
+        std::fs::write(dir.path().join("src/db/pool.rs"), "pub fn query() {}\n").unwrap();
+        std::fs::write(
+            dir.path().join("src/services/users.rs"),
+            "use crate::db::pool;\npub fn list() { pool::query(); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/controllers/users.rs"),
+            "use crate::db::pool;\npub fn a() {}\npub fn b() {}\npub fn c() { let _ = Some(1).unwrap(); }\n",
+        )
+        .unwrap();
+
+        // Service importing db is allowed (and <= 3 lines, <= 2 symbols).
+        let ok = eval_plan(dir.path(), &[PlannedFile::path("src/services/users.rs")]);
+        assert!(ok.allowed, "{ok:?}");
+
+        // Controller importing db + >3 lines + >2 symbols + .unwrap() triggers all 4 violations.
+        let bad = eval_plan(dir.path(), &[PlannedFile::path("src/controllers/users.rs")]);
+        assert!(!bad.allowed);
+        let kinds: Vec<ViolationKind> = bad.violations.iter().map(|v| v.kind).collect();
+        assert!(
+            kinds.contains(&ViolationKind::UnauthorizedImporter),
+            "{bad:?}"
+        );
+        assert!(kinds.contains(&ViolationKind::MaxLinesExceeded), "{bad:?}");
+        assert!(
+            kinds.contains(&ViolationKind::MaxSymbolsExceeded),
+            "{bad:?}"
+        );
+        assert!(kinds.contains(&ViolationKind::ForbiddenPattern), "{bad:?}");
+
+        // Cycle rule triggers ImportCycle.
+        let cycle = eval_plan(
+            dir.path(),
+            &[
+                PlannedFile::with_content("src/a.rs", "use crate::b::fb;\npub fn fa() {}"),
+                PlannedFile::with_content("src/b.rs", "use crate::a::fa;\npub fn fb() {}"),
+            ],
+        );
+        assert!(
+            cycle
+                .violations
+                .iter()
+                .any(|v| v.kind == ViolationKind::ImportCycle),
+            "{cycle:?}"
+        );
+
+        let suggested = suggest_rules(dir.path());
+        assert!(suggested
+            .rules
+            .iter()
+            .any(|r| r.id == "db-only-from-services" || r.id == "api-no-direct-db"));
     }
 }
