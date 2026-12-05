@@ -4,7 +4,7 @@
 # `updpkgsums` after bumping pkgver to pin the release tarball checksum.
 
 pkgname=trace
-pkgver=2.8.0
+pkgver=2.9.0
 pkgrel=1
 pkgdesc="Architectural memory engine and MCP server for AI coding agents"
 arch=('x86_64' 'aarch64')
