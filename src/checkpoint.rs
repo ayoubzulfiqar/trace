@@ -4,7 +4,11 @@
 //! so interrupted agents (e.g., hit by a rate limit or quota lockout) can hand
 //! off cleanly to another agent or provider via `trace_checkpoint`.
 
+use crate::invariant::{self, PlannedFile};
 use crate::root::resolve_in_root;
+use crate::scan;
+use crate::structural::extract_with_lang;
+use crate::tree_sitter_detector::Lang;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -15,8 +19,11 @@ use std::time::SystemTime;
 
 /// Volatile checkpoint file inside `<root>/.trace/`.
 pub const CHECKPOINT_FILE: &str = "checkpoint.json";
+/// Directory holding parked/named checkpoints inside `<root>/.trace/`.
+pub const CHECKPOINTS_DIR: &str = "checkpoints";
 
 const MAX_DIFF_SUMMARY_CHARS: usize = 2000;
+const MAX_HUNK_PREVIEW_CHARS: usize = 1200;
 static CHECKPOINT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -83,6 +90,10 @@ pub struct Checkpoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_agent: Option<String>,
     #[serde(default)]
+    pub handoff_count: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<String>,
+    #[serde(default)]
     pub accomplished: Vec<AccomplishedEntry>,
     #[serde(default)]
     pub vouch_status: VouchStatus,
@@ -133,6 +144,66 @@ pub struct GitReconciliation {
 pub struct LoadOutcome {
     pub checkpoint: Option<Checkpoint>,
     pub quarantined_corrupt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckpointSummary {
+    pub task_id: String,
+    pub goal: String,
+    pub status: CheckpointStatus,
+    pub vouch_status: VouchStatus,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_agent: Option<String>,
+    pub handoff_count: u32,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DirtyHunkRange {
+    pub file: String,
+    pub start_line: usize,
+    pub line_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VouchReport {
+    pub task_id: String,
+    pub vouch_status: VouchStatus,
+    pub allowed: bool,
+    pub errors: usize,
+    pub warnings: usize,
+    pub parse_errors: usize,
+    pub files_checked: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failure_reasons: Vec<String>,
+}
+
+pub fn checkpoints_dir(root: &Path) -> PathBuf {
+    root.join(".trace").join(CHECKPOINTS_DIR)
+}
+
+fn sanitize_task_id(task_id: &str) -> String {
+    let cleaned: String = task_id
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "task".to_string()
+    } else {
+        cleaned
+    }
+}
+
+pub fn task_checkpoint_path(root: &Path, task_id: &str) -> PathBuf {
+    checkpoints_dir(root).join(format!("{}.json", sanitize_task_id(task_id)))
 }
 
 pub fn checkpoint_path(root: &Path) -> PathBuf {
@@ -285,16 +356,36 @@ fn quarantine_corrupt_checkpoint(root: &Path, path: &Path) -> Option<String> {
     }
 }
 
-fn read_checkpoint_unlocked(root: &Path) -> Result<Option<Checkpoint>, String> {
-    let path = checkpoint_path(root);
+fn read_checkpoint_file(path: &Path) -> Result<Option<Checkpoint>, String> {
     if !path.exists() {
         return Ok(None);
     }
-    let text = std::fs::read_to_string(&path)
+    let text = std::fs::read_to_string(path)
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let cp: Checkpoint = serde_json::from_str(&text)
         .map_err(|e| format!("invalid checkpoint file {}: {e}", path.display()))?;
     Ok(Some(cp))
+}
+
+fn read_checkpoint_unlocked(root: &Path) -> Result<Option<Checkpoint>, String> {
+    read_checkpoint_file(&checkpoint_path(root))
+}
+
+fn write_checkpoint_atomic(dir: &Path, target: &Path, cp: &Checkpoint) -> Result<(), String> {
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(cp)
+        .map_err(|e| format!("failed to serialize checkpoint: {e}"))?;
+    let seq = CHECKPOINT_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".checkpoint.tmp-{}-{seq}", std::process::id()));
+    std::fs::write(&tmp, format!("{json}\n"))
+        .map_err(|e| format!("failed to write temporary checkpoint: {e}"))?;
+    std::fs::rename(&tmp, target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("failed to replace {}: {e}", target.display())
+    })
 }
 
 /// Load the active volatile checkpoint from `<root>/.trace/checkpoint.json`, if present.
@@ -322,6 +413,107 @@ pub fn load_checkpoint_or_quarantine(root: &Path) -> Result<LoadOutcome, String>
             })
         }
     }
+}
+
+/// Load a specific named task checkpoint (from `.trace/checkpoint.json` or parked in
+/// `.trace/checkpoints/<task_id>.json`), promoting it to active if found in parked storage.
+pub fn load_task_checkpoint(root: &Path, task_id: &str) -> Result<LoadOutcome, String> {
+    let _lock = checkpoint_lock(root)?;
+    let dir = ensure_trace_dir(root)?;
+    let wanted = sanitize_task_id(task_id);
+    let active = match read_checkpoint_unlocked(root) {
+        Ok(cp) => (cp, None),
+        Err(_) => (
+            None,
+            quarantine_corrupt_checkpoint(root, &checkpoint_path(root)),
+        ),
+    };
+    if let (Some(cp), quarantined) = active {
+        if sanitize_task_id(&cp.task_id) == wanted || cp.task_id == task_id.trim() {
+            return Ok(LoadOutcome {
+                checkpoint: Some(cp),
+                quarantined_corrupt: quarantined,
+            });
+        }
+        // Park the currently active checkpoint before switching.
+        let parked_prev = task_checkpoint_path(root, &cp.task_id);
+        let _ = write_checkpoint_atomic(&dir, &parked_prev, &cp);
+    }
+
+    let parked = task_checkpoint_path(root, task_id);
+    match read_checkpoint_file(&parked) {
+        Ok(Some(cp)) => {
+            write_checkpoint_atomic(&dir, &checkpoint_path(root), &cp)?;
+            Ok(LoadOutcome {
+                checkpoint: Some(cp),
+                quarantined_corrupt: None,
+            })
+        }
+        Ok(None) => Ok(LoadOutcome::default()),
+        Err(_) => {
+            let moved = quarantine_corrupt_checkpoint(root, &parked);
+            Ok(LoadOutcome {
+                checkpoint: None,
+                quarantined_corrupt: moved,
+            })
+        }
+    }
+}
+
+/// List the active checkpoint and any parked task checkpoints in `<root>/.trace/checkpoints/`.
+pub fn list_checkpoints(root: &Path) -> Result<Vec<CheckpointSummary>, String> {
+    let mut active_id: Option<String> = None;
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Ok(Some(cp)) = read_checkpoint_unlocked(root) {
+        active_id = Some(cp.task_id.clone());
+        seen.insert(cp.task_id.clone());
+        items.push(CheckpointSummary {
+            task_id: cp.task_id,
+            goal: cp.goal,
+            status: cp.status,
+            vouch_status: cp.vouch_status,
+            updated_at: cp.updated_at,
+            last_agent: cp.last_agent,
+            handoff_count: cp.handoff_count,
+            active: true,
+        });
+    }
+
+    let dir = checkpoints_dir(root);
+    if dir.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Ok(Some(cp)) = read_checkpoint_file(&path) {
+                    if seen.insert(cp.task_id.clone()) {
+                        let active = active_id.as_deref() == Some(cp.task_id.as_str());
+                        items.push(CheckpointSummary {
+                            task_id: cp.task_id,
+                            goal: cp.goal,
+                            status: cp.status,
+                            vouch_status: cp.vouch_status,
+                            updated_at: cp.updated_at,
+                            last_agent: cp.last_agent,
+                            handoff_count: cp.handoff_count,
+                            active,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    items.sort_by(|a, b| {
+        b.active
+            .cmp(&a.active)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+    });
+    Ok(items)
 }
 
 fn fingerprint_file(abs: &Path) -> Option<FileFingerprint> {
@@ -404,64 +596,100 @@ pub fn save_checkpoint(root: &Path, input: SaveCheckpointInput) -> Result<Checkp
     let (git_branch, head_sha) = current_git_head(root);
     let dirty_fingerprints = snapshot_dirty_fingerprints(root);
 
-    let mut cp = if starting_new {
-        let goal = input
-            .goal
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "missing required argument 'goal' for new checkpoint".to_string())?
-            .to_string();
-        let task_id = input
-            .task_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| generate_task_id(&goal));
-        Checkpoint {
-            task_id,
-            goal,
-            status: input.status.unwrap_or(CheckpointStatus::InProgress),
-            updated_at: now_iso_utc(),
-            last_agent: input.last_agent.filter(|s| !s.trim().is_empty()),
-            accomplished: Vec::new(),
-            vouch_status: input.vouch_status.unwrap_or(VouchStatus::Unverified),
-            dead_ends: Vec::new(),
-            next_step: None,
-            git_branch,
-            head_sha,
-            dirty_fingerprints,
-        }
-    } else {
-        let mut prev = existing.expect("existing checkpoint verified above");
-        if let Some(goal) = input
-            .goal
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+    let switching_to_parked = match (&existing, &input.task_id) {
+        (Some(prev), Some(new_id))
+            if !new_id.trim().is_empty() && new_id.trim() != prev.task_id =>
         {
-            prev.goal = goal.to_string();
+            let parked_prev = task_checkpoint_path(root, &prev.task_id);
+            let _ = write_checkpoint_atomic(&dir, &parked_prev, prev);
+            read_checkpoint_file(&task_checkpoint_path(root, new_id))
+                .ok()
+                .flatten()
         }
-        if let Some(status) = input.status {
-            prev.status = status;
+        (None, Some(new_id)) if !new_id.trim().is_empty() => {
+            read_checkpoint_file(&task_checkpoint_path(root, new_id))
+                .ok()
+                .flatten()
         }
-        if let Some(agent) = input.last_agent.filter(|s| !s.trim().is_empty()) {
-            prev.last_agent = Some(agent);
+        _ => None,
+    };
+
+    let base = if starting_new {
+        switching_to_parked
+    } else {
+        existing
+    };
+
+    let mut cp = match base {
+        None => {
+            let goal = input
+                .goal
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "missing required argument 'goal' for new checkpoint".to_string())?
+                .to_string();
+            let task_id = input
+                .task_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| generate_task_id(&goal));
+            let last_agent = input.last_agent.filter(|s| !s.trim().is_empty());
+            let agents = last_agent.iter().cloned().collect();
+            Checkpoint {
+                task_id,
+                goal,
+                status: input.status.unwrap_or(CheckpointStatus::InProgress),
+                updated_at: now_iso_utc(),
+                last_agent,
+                handoff_count: 0,
+                agents,
+                accomplished: Vec::new(),
+                vouch_status: input.vouch_status.unwrap_or(VouchStatus::Unverified),
+                dead_ends: Vec::new(),
+                next_step: None,
+                git_branch,
+                head_sha,
+                dirty_fingerprints,
+            }
         }
-        if let Some(vouch) = input.vouch_status {
-            prev.vouch_status = vouch;
+        Some(mut prev) => {
+            if let Some(goal) = input
+                .goal
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                prev.goal = goal.to_string();
+            }
+            if let Some(status) = input.status {
+                prev.status = status;
+            }
+            if let Some(agent) = input.last_agent.filter(|s| !s.trim().is_empty()) {
+                if prev.last_agent.as_deref().is_some_and(|old| old != agent) {
+                    prev.handoff_count = prev.handoff_count.saturating_add(1);
+                }
+                if !prev.agents.contains(&agent) {
+                    prev.agents.push(agent.clone());
+                }
+                prev.last_agent = Some(agent);
+            }
+            if let Some(vouch) = input.vouch_status {
+                prev.vouch_status = vouch;
+            }
+            prev.updated_at = now_iso_utc();
+            prev.git_branch = git_branch;
+            prev.head_sha = head_sha;
+            prev.dirty_fingerprints = dirty_fingerprints;
+            prev
         }
-        prev.updated_at = now_iso_utc();
-        prev.git_branch = git_branch;
-        prev.head_sha = head_sha;
-        prev.dirty_fingerprints = dirty_fingerprints;
-        prev
     };
 
     if let Some(entries) = input.accomplished {
         let normalized = normalize_accomplished(root, entries)?;
-        if input.replace || starting_new {
+        if input.replace {
             cp.accomplished = normalized;
         } else {
             merge_accomplished(&mut cp.accomplished, normalized);
@@ -474,7 +702,7 @@ pub fn save_checkpoint(root: &Path, input: SaveCheckpointInput) -> Result<Checkp
             .map(|d| d.trim().to_string())
             .filter(|d| !d.is_empty())
             .collect();
-        if input.replace || starting_new {
+        if input.replace {
             cp.dead_ends = normalized;
         } else {
             push_unique_str(&mut cp.dead_ends, normalized);
@@ -485,30 +713,211 @@ pub fn save_checkpoint(root: &Path, input: SaveCheckpointInput) -> Result<Checkp
         cp.next_step = Some(normalize_next_step(root, next_step)?);
     }
 
-    let json = serde_json::to_string_pretty(&cp)
-        .map_err(|e| format!("failed to serialize checkpoint: {e}"))?;
-    let target = checkpoint_path(root);
-    let seq = CHECKPOINT_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".checkpoint.tmp-{}-{seq}", std::process::id()));
-    std::fs::write(&tmp, format!("{json}\n"))
-        .map_err(|e| format!("failed to write temporary checkpoint: {e}"))?;
-    std::fs::rename(&tmp, &target).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("failed to replace {}: {e}", target.display())
-    })?;
+    write_checkpoint_atomic(&dir, &checkpoint_path(root), &cp)?;
+    write_checkpoint_atomic(&dir, &task_checkpoint_path(root, &cp.task_id), &cp)?;
 
     Ok(cp)
 }
 
-/// Remove `<root>/.trace/checkpoint.json` if it exists. Returns whether a file was removed.
+/// Remove `<root>/.trace/checkpoint.json` (and its parked copy) if it exists. Returns whether a file was removed.
 pub fn clear_checkpoint(root: &Path) -> Result<bool, String> {
     let _lock = checkpoint_lock(root)?;
     let path = checkpoint_path(root);
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(format!("failed to clear {}: {e}", path.display())),
+    let active_task = read_checkpoint_unlocked(root)
+        .ok()
+        .flatten()
+        .map(|cp| cp.task_id);
+    let removed = match std::fs::remove_file(&path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("failed to clear {}: {e}", path.display())),
+    };
+    if let Some(task_id) = active_task {
+        let _ = std::fs::remove_file(task_checkpoint_path(root, &task_id));
     }
+    Ok(removed)
+}
+
+/// Remove a specific checkpoint by `task_id` from active and parked storage.
+pub fn clear_task_checkpoint(root: &Path, task_id: &str) -> Result<bool, String> {
+    let _lock = checkpoint_lock(root)?;
+    let mut removed = false;
+    if let Ok(Some(active)) = read_checkpoint_unlocked(root) {
+        if active.task_id == task_id
+            || sanitize_task_id(&active.task_id) == sanitize_task_id(task_id)
+        {
+            let _ = std::fs::remove_file(checkpoint_path(root));
+            removed = true;
+        }
+    }
+    match std::fs::remove_file(task_checkpoint_path(root, task_id)) {
+        Ok(()) => removed = true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("failed to clear task checkpoint: {e}")),
+    }
+    Ok(removed)
+}
+
+/// Extract compact unified diff hunks and changed line ranges for dirty tracked files.
+pub fn dirty_hunk_preview(root: &Path, dirty: &[DirtyFile]) -> (String, Vec<DirtyHunkRange>) {
+    let tracked_paths: Vec<&str> = dirty
+        .iter()
+        .filter(|d| d.git_status != "??" && !d.git_status.contains('D'))
+        .map(|d| d.path.as_str())
+        .take(10)
+        .collect();
+    if tracked_paths.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    let has_head = run_git(root, &["rev-parse", "--verify", "HEAD"]).is_some();
+    let mut args = vec!["diff"];
+    if has_head {
+        args.push("HEAD");
+    }
+    args.extend(["-U1", "--no-color", "--"]);
+    args.extend(tracked_paths);
+    let Some(raw) = run_git(root, &args) else {
+        return (String::new(), Vec::new());
+    };
+
+    let mut hunks = Vec::new();
+    let mut current_file: Option<String> = None;
+    let mut preview = String::new();
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("+++ b/") {
+            current_file = Some(rest.replace('\\', "/"));
+        } else if line.starts_with("@@ ") {
+            if let Some(file) = &current_file {
+                if let Some((start, count)) = parse_hunk_header(line) {
+                    hunks.push(DirtyHunkRange {
+                        file: file.clone(),
+                        start_line: start,
+                        line_count: count,
+                    });
+                }
+            }
+        }
+        if preview.chars().count() < MAX_HUNK_PREVIEW_CHARS
+            && (line.starts_with("+++ ")
+                || line.starts_with("@@ ")
+                || (line.starts_with('+') && !line.starts_with("+++"))
+                || (line.starts_with('-') && !line.starts_with("---")))
+        {
+            if !preview.is_empty() {
+                preview.push('\n');
+            }
+            preview.push_str(line);
+        }
+    }
+    if preview.chars().count() > MAX_HUNK_PREVIEW_CHARS {
+        preview = format!(
+            "{}…",
+            preview
+                .chars()
+                .take(MAX_HUNK_PREVIEW_CHARS)
+                .collect::<String>()
+        );
+    }
+    (preview, hunks)
+}
+
+fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
+    let plus = line.split_whitespace().find(|tok| tok.starts_with('+'))?;
+    let spec = plus.trim_start_matches('+');
+    let (start_str, count_str) = spec.split_once(',').unwrap_or((spec, "1"));
+    let start = start_str.parse::<usize>().ok()?;
+    let count = count_str.parse::<usize>().ok()?;
+    Some((start, count.max(1)))
+}
+
+/// Objectively verify the active checkpoint's touched/dirty files against architectural rules
+/// and syntax parsing, updating `vouch_status` (`vouched` or `failed`) in `.trace/checkpoint.json`.
+pub fn vouch_checkpoint(root: &Path) -> Result<VouchReport, String> {
+    let mut cp =
+        load_checkpoint(root)?.ok_or_else(|| "no active checkpoint to vouch".to_string())?;
+    let rec = reconcile_with_checkpoint(root, Some(&cp));
+    let mut files = referenced_files(&cp);
+    for d in &rec.uncheckpointed_dirty_files {
+        if !d.git_status.contains('D') && !files.contains(&d.path) {
+            files.push(d.path.clone());
+        }
+    }
+    if files.is_empty() {
+        files = scan::collect_files(root)
+            .files
+            .into_iter()
+            .take(500)
+            .map(|f| f.rel)
+            .collect();
+    }
+
+    let planned: Vec<PlannedFile> = files.iter().map(PlannedFile::path).collect();
+    let eval = if planned.is_empty() {
+        invariant::EvalResult {
+            allowed: true,
+            ..Default::default()
+        }
+    } else {
+        invariant::eval_plan(root, &planned)
+    };
+
+    let mut parse_errors = 0usize;
+    let mut failure_reasons = Vec::new();
+    for rel in &files {
+        let Some(lang) = Lang::from_path(rel) else {
+            continue;
+        };
+        let Ok(resolved) = resolve_in_root(root, rel) else {
+            continue;
+        };
+        if let Ok(text) = std::fs::read_to_string(&resolved.abs) {
+            let facts = extract_with_lang(&resolved.rel, lang, &text);
+            if facts.has_parse_errors {
+                parse_errors += 1;
+                failure_reasons.push(format!("syntax parse error in {rel}"));
+            }
+        }
+    }
+    if let Some(err) = &eval.config_error {
+        failure_reasons.push(format!("rules config error: {err}"));
+    }
+    for v in eval
+        .violations
+        .iter()
+        .filter(|v| v.severity == invariant::Severity::Error)
+        .take(5)
+    {
+        failure_reasons.push(format!("[{}] {}: {}", v.rule_id, v.file, v.detail));
+    }
+
+    let passed = eval.allowed && eval.config_error.is_none() && parse_errors == 0;
+    let vouch_status = if passed {
+        VouchStatus::Vouched
+    } else {
+        VouchStatus::Failed
+    };
+    let task_id = cp.task_id.clone();
+
+    cp = save_checkpoint(
+        root,
+        SaveCheckpointInput {
+            task_id: Some(task_id.clone()),
+            vouch_status: Some(vouch_status),
+            dead_ends: (!passed).then(|| failure_reasons.clone()),
+            ..Default::default()
+        },
+    )?;
+
+    Ok(VouchReport {
+        task_id: cp.task_id,
+        vouch_status: cp.vouch_status,
+        allowed: passed,
+        errors: eval.errors,
+        warnings: eval.warnings,
+        parse_errors,
+        files_checked: files.len(),
+        failure_reasons,
+    })
 }
 
 /// Collect unique repository-relative file paths referenced by `accomplished` and `next_step`.
@@ -1057,5 +1466,75 @@ mod tests {
         let cp = load_checkpoint(dir.path()).unwrap().unwrap();
         assert_eq!(cp.accomplished.len(), 8);
         assert_eq!(cp.dead_ends.len(), 8);
+    }
+
+    #[test]
+    fn multi_task_parking_handoff_count_hunks_and_vouch_work() {
+        let dir = init_git_repo();
+        // Save task A with hermes, then hand off to opencode.
+        save_checkpoint(
+            dir.path(),
+            SaveCheckpointInput {
+                task_id: Some("task-a".into()),
+                goal: Some("Task A".into()),
+                last_agent: Some("hermes".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let a2 = save_checkpoint(
+            dir.path(),
+            SaveCheckpointInput {
+                task_id: Some("task-a".into()),
+                last_agent: Some("opencode".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(a2.handoff_count, 1);
+        assert_eq!(a2.agents, vec!["hermes", "opencode"]);
+
+        // Start task B -> task A is parked in .trace/checkpoints/task-a.json.
+        save_checkpoint(
+            dir.path(),
+            SaveCheckpointInput {
+                task_id: Some("task-b".into()),
+                goal: Some("Task B".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let list = list_checkpoints(dir.path()).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].task_id, "task-b");
+        assert!(list[0].active);
+        assert_eq!(list[1].task_id, "task-a");
+        assert!(!list[1].active);
+
+        // Switch back to task A via load_task_checkpoint.
+        let switched = load_task_checkpoint(dir.path(), "task-a").unwrap();
+        assert_eq!(switched.checkpoint.unwrap().task_id, "task-a");
+
+        // Write valid Rust and vouch -> Vouched.
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn init() {}\npub fn ok() {}\n",
+        )
+        .unwrap();
+        let dirty = reconcile_with_checkpoint(dir.path(), None);
+        let (preview, hunks) = dirty_hunk_preview(dir.path(), &dirty.uncheckpointed_dirty_files);
+        assert!(preview.contains("src/lib.rs"));
+        assert!(!hunks.is_empty());
+
+        let vouched = vouch_checkpoint(dir.path()).unwrap();
+        assert_eq!(vouched.vouch_status, VouchStatus::Vouched);
+        assert!(vouched.allowed);
+
+        // Write broken syntax -> vouch fails and records dead end.
+        fs::write(dir.path().join("src/lib.rs"), "pub fn broken( {\n").unwrap();
+        let failed = vouch_checkpoint(dir.path()).unwrap();
+        assert_eq!(failed.vouch_status, VouchStatus::Failed);
+        assert!(!failed.allowed);
+        assert!(failed.parse_errors >= 1);
     }
 }
