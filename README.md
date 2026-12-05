@@ -133,9 +133,9 @@ the agents it finds. Re-run it to upgrade. Options such as `TRACE_VERSION`,
 
 | Distribution | Install |
 |---|---|
-| Debian / Ubuntu | `sudo apt install ./trace_2.7.0-1_amd64.deb` |
-| Fedora | `sudo dnf install ./trace-2.7.0-1.x86_64.rpm` |
-| Arch | `sudo pacman -U trace-2.7.0-1-x86_64.pkg.tar.zst` |
+| Debian / Ubuntu | `sudo apt install ./trace_2.8.0-1_amd64.deb` |
+| Fedora | `sudo dnf install ./trace-2.8.0-1.x86_64.rpm` |
+| Arch | `sudo pacman -U trace-2.8.0-1-x86_64.pkg.tar.zst` |
 
 Download them from the [releases page](https://github.com/ayoubzulfiqar/trace/releases), or let the installer do it with `TRACE_PACKAGE=1`. Both amd64 and arm64 are built for Debian and Fedora.
 

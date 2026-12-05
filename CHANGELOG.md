@@ -4,6 +4,25 @@ All notable changes to trace are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+## [2.8.0] — 2026-12-05
+
+Cross-agent execution checkpointing, git lockout reconciliation, and CLI/bootstrap workflow support.
+
+### Added
+
+- **Cross-agent execution checkpointing (`trace_checkpoint`):** volatile in-flight task state stored atomically in `.trace/checkpoint.json` (separate from permanent SQLite session history), with advisory `.trace/checkpoint.lock` locking and corrupt-file quarantine.
+  - `save`: incrementally records `task_id`, `goal`, `status`, `last_agent`, `accomplished` (merging files per step), `vouch_status`, `dead_ends`, `next_step`, `git_branch`, `head_sha`, and content fingerprints (`dirty_fingerprints`), refreshing ISO-8601 UTC `updated_at`.
+  - `resume`: loads the active checkpoint, attaches compact codebase map context (prioritized around `next_step.line_hint`), matching architectural rules, and up to 3 accepted ADRs, and runs **Git Lockout Reconciliation** (`git status --porcelain -uall` + `git diff HEAD --stat`, untracked file summaries, content fingerprint drift, branch/`HEAD` drift, and automatic `eval_plan` checks reporting `dirty_violations`).
+  - `complete`: archives a milestone summary and touched files into permanent `trace.db` session history and clears `.trace/checkpoint.json`.
+- **CLI & agent workflow bootstrap:**
+  - `trace checkpoint status` / `trace checkpoint clear` subcommands and active checkpoint output in `trace status`.
+  - `trace setup --project-rules` to idempotently write or remove a marked trace workflow block in `AGENTS.md` (or existing `CLAUDE.md`).
+  - Updated MCP `initialize` `INSTRUCTIONS` and documentation for the `resume` → incremental `save` → `complete` workflow.
+
+### Changed
+
+- Added single-load `invariant::rules_for_paths` (`PathRules`) so `resume` loads and compiles project rules once across all referenced files.
+
 ## [2.7.0] — 2026-09-27
 
 Eleven more languages, query paths that no longer scan the whole graph, and the
@@ -216,5 +235,7 @@ A ground-up audit and rewrite of the engine, protocol layer, transport and tooli
 
 - The initial MCP server: tree-sitter/syn structural extraction, `.architectural-rules.json` constraint engine, Markdown ADRs, and SQLite execution memory.
 
+[2.8.0]: https://github.com/ayoubzulfiqar/trace/releases/tag/v2.8.0
+[2.7.0]: https://github.com/ayoubzulfiqar/trace/releases/tag/v2.7.0
 [2.6.9]: https://github.com/ayoubzulfiqar/trace/releases/tag/v2.6.9
 [1.6.9]: https://github.com/ayoubzulfiqar/trace/releases/tag/v1.6.9
