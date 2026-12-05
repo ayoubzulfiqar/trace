@@ -23,9 +23,12 @@ Every `trace` command, what it prints, and what it exits with.
 | Command | Purpose |
 |---|---|
 | `trace scan` | Index the project and print statistics |
-| `trace check` | Enforce architectural rules; non-zero exit on violations |
+| `trace check` | Enforce architectural rules (`--cycles`, `--vouch`, `--strict`); non-zero exit on violations |
 | `trace status` | Show project, index, rules, decisions, history, checkpoint and daemon state |
-| `trace checkpoint` | Inspect or clear the active volatile checkpoint (`.trace/checkpoint.json`) |
+| `trace init` | Initialize trace (scan, starter `.architectural-rules.json`, `AGENTS.md` workflow rules) |
+| `trace doctor` | Diagnose root, index cache, rules, checkpoint health, git and daemon state |
+| `trace history` | Prune old execution history (`trace history prune --days 30`) |
+| `trace checkpoint` | Inspect, list, vouch or clear volatile checkpoints (`.trace/checkpoint.json`) |
 | `trace setup` | Register trace with installed AI agents |
 | `trace list-agents` | List detected agents (changes nothing) |
 | `trace serve` | Serve MCP over stdio — agents run this, not you |
@@ -86,6 +89,8 @@ Checks files against the project's [architectural rules](rules.md). This is the 
 |---|---|
 | `--root <ROOT>` | Project root (rules are loaded from here) |
 | `--strict` | Fail on warnings as well as errors |
+| `--cycles` | Also check for circular module imports |
+| `--vouch` | Stamp `vouch_status` (`vouched`/`failed`) on the active checkpoint |
 | `--json` | Machine-readable output |
 
 With no file arguments, every source file in the project is checked.
@@ -129,14 +134,14 @@ One screen telling you what trace thinks about this project.
 
 ```console
 $ trace status
-trace 2.8.0
+trace 2.9.0
   Project root:  /home/me/code/demo
   Indexed files: 3 (cached in /home/me/code/demo/.trace/trace.db)
   Rules:         1 from /home/me/code/demo/.architectural-rules.json
   Decisions:     2 in /home/me/code/demo/docs/decisions
-  Sessions:      1
+  Sessions:      1 (completed checkpoints: 0, handoffs: 0)
   Checkpoint:    none active
-  Daemon:        running (pid 21188) on /home/me/.trace/project-1f23266ae370/daemon-2.8.0.sock
+  Daemon:        running (pid 21188) on /home/me/.trace/project-1f23266ae370/daemon-2.9.0.sock
 ```
 
 `--json` adds the same information as an object, including `blocked` (why project tools are disabled, or `null`) and the daemon's socket path. Use it in scripts:
@@ -153,7 +158,12 @@ trace status --json | jq -r '.indexed_files'
 trace setup [--dry-run] [--remove] [--root <ROOT>] [--project-rules]
 trace list-agents
 trace checkpoint status [--json] [ROOT]
+trace checkpoint list [--json] [ROOT]
+trace checkpoint vouch [--json] [ROOT]
 trace checkpoint clear [--json] [ROOT]
+trace init [--dry-run] [--json] [ROOT]
+trace doctor [--json] [ROOT]
+trace history prune [--days <N>] [--json] [ROOT]
 ```
 
 `trace setup` finds installed agents and adds a trace MCP server entry to each one's configuration. With `--project-rules`, it also writes (or removes with `--remove`) a marked workflow block in `AGENTS.md` (or existing `CLAUDE.md`).
