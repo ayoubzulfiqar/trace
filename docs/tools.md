@@ -1,6 +1,6 @@
 # Tool reference
 
-The 17 tools trace exposes over MCP: what each one is for, what you pass it, and what comes back. Your agent calls these; you rarely do.
+The 20 tools trace exposes over MCP (plus built-in MCP resources and prompts): what each one is for, what you pass it, and what comes back. Your agent calls these; you rarely do.
 
 [Documentation index](README.md) · [Getting started](USAGE.md) · [How it works](concepts.md) · [CLI reference](cli.md)
 
@@ -10,7 +10,7 @@ Every tool returns JSON. Paths are relative to the project root (absolute paths 
 
 | Group | Tools |
 |---|---|
-| [1. Code structure](#1-code-structure) | `get_symbol_outline`, `find_symbol`, `find_callers`, `find_callees`, `get_imports`, `find_importers`, `list_routes` |
+| [1. Code structure](#1-code-structure) | `get_symbol_outline`, `find_symbol`, `find_callers`, `find_callees`, `get_imports`, `find_importers`, `list_routes`, `find_impact`, `find_cycles`, `get_repo_overview` |
 | [2. Guardrails](#2-guardrails) | `eval_plan`, `list_rules` |
 | [3. Decisions](#3-decisions) | `search_decisions`, `record_decision` |
 | [4. Session memory & checkpoints](#4-session-memory) | `trace_checkpoint`, `record_session`, `get_recent_history`, `get_file_history` |
@@ -194,6 +194,18 @@ Recognised frameworks, by language:
 
 **Use it when** you need the API surface: which endpoints exist, which file serves one, whether a path is already taken.
 
+### `find_impact`
+
+Transitive blast radius of a symbol or repository file up to `depth` hops (`1..=6`, default `3`). Returns impacted files, callers, and affected HTTP routes.
+
+### `find_cycles`
+
+Detect circular import chains across repository files (optionally filtered by `path_prefix`).
+
+### `get_repo_overview`
+
+Directory-level module breakdown, language counts, and most-imported hub files.
+
 ## 2. Guardrails
 
 ### `eval_plan`
@@ -298,7 +310,7 @@ Volatile cross-agent execution checkpoint stored in `.trace/checkpoint.json` (se
 
 | Argument | Type | Default | Meaning |
 |---|---|---|---|
-| `action` **(required)** | string | — | `"resume"`, `"save"`, or `"complete"` |
+| `action` **(required)** | string | — | `"resume"`, `"save"`, `"complete"`, `"list"`, or `"vouch"` |
 | `task_id` | string | auto-generated | Task slug or identifier |
 | `goal` | string | — | Concise description of the overall task (required when starting a new checkpoint) |
 | `status` | string | `"in_progress"` | `"in_progress"`, `"blocked"`, or `"completed"` |
@@ -310,9 +322,11 @@ Volatile cross-agent execution checkpoint stored in `.trace/checkpoint.json` (se
 | `summary` | string | synthesized | Milestone summary recorded to permanent history on `"complete"` |
 | `replace` | boolean | `false` | Replace `accomplished`/`dead_ends` instead of appending on `"save"` |
 
-- **`resume`**: Loads `.trace/checkpoint.json` (quarantining corrupt JSON cleanly if needed, or returning `{"has_active_checkpoint": false, "status": "idle"}`), attaches compact codebase map (`code_context`, prioritized around `next_step.line_hint`), matching architectural rules (`rules_context`), relevant accepted ADRs (`decisions_context`), and runs **Git Lockout Reconciliation** (`git status --porcelain` + `git diff --stat`, content fingerprints, untracked file summaries, branch/`HEAD` drift, and automatic `eval_plan` checks reporting `dirty_violations` on `uncheckpointed_dirty_files`).
-- **`save`**: Incrementally creates or updates `.trace/checkpoint.json` and refreshes `updated_at` (ISO-8601 UTC).
-- **`complete`**: Records a milestone summary and touched files into permanent session history (`trace.db`) and clears `.trace/checkpoint.json`.
+- **`resume`**: Loads `.trace/checkpoint.json` (or switches to a parked `task_id`, quarantining corrupt JSON if needed, or returning `{"has_active_checkpoint": false, "status": "idle"}`), attaches compact codebase map (`code_context`, prioritized around `next_step.line_hint`), matching architectural rules (`rules_context`), relevant accepted ADRs (`decisions_context`), and runs **Git Lockout Reconciliation** (`git status --porcelain` + `git diff --stat`, `dirty_diff_preview` hunks + `dirty_symbols`, content fingerprints, untracked file summaries, branch/`HEAD` drift, and automatic `eval_plan` checks reporting `dirty_violations` on `uncheckpointed_dirty_files`).
+- **`save`**: Incrementally creates or updates `.trace/checkpoint.json` (and parks parallel `task_id`s in `.trace/checkpoints/`), tracking `handoff_count` and refreshing `updated_at` (ISO-8601 UTC).
+- **`vouch`**: Verifies referenced and dirty files against architectural rules and syntax parsing, stamping `vouch_status` (`"vouched"` or `"failed"`).
+- **`list`**: Lists the active checkpoint and any parked checkpoints in `.trace/checkpoints/`.
+- **`complete`**: Records a milestone summary, touched files, and handoff metrics into permanent session history (`trace.db`) and clears the active/parked checkpoint.
 
 **Use it** at every session start (`resume`), after every file edit or test run (`save`), and once verified (`complete`).
 
@@ -410,17 +424,25 @@ Re-parse every file, ignoring the cache. Takes no arguments; returns the same sh
 |---|---|
 | "What is in this file?" | `get_symbol_outline` |
 | "Where is `X` defined?" | `find_symbol` |
-| "What breaks if I change `X`?" | `find_callers` |
+| "What breaks if I change `X`?" | `find_callers`, `find_impact` |
 | "What does `X` depend on?" | `find_callees`, `get_imports` |
+| "Are there circular imports?" | `find_cycles` |
+| "How is this codebase structured?" | `get_repo_overview` |
 | "Who uses this file or package?" | `find_importers` |
 | "What endpoints exist?" | `list_routes` |
 | "Am I allowed to write this?" | `eval_plan` |
 | "What are the rules here?" | `list_rules` |
 | "Why is it built this way?" | `search_decisions` |
 | "We just decided something." | `record_decision` |
-| "Where did the last agent stop?" | `trace_checkpoint` (`resume`) |
+| "Where did the last agent stop?" | `trace_checkpoint` (`resume` / `list`) |
+| "Did my edits pass rules and parsing?" | `trace_checkpoint` (`vouch`) |
 | "What happened last time?" | `get_recent_history`, `get_file_history` |
 | "What did I just do?" | `trace_checkpoint` (`save` / `complete`), `record_session` |
+
+### MCP Resources & Prompts
+
+- **Resources (`resources/list`, `resources/read`):** `trace://checkpoint`, `trace://rules`, `trace://routes`, `trace://overview`, `trace://decisions`
+- **Prompts (`prompts/list`, `prompts/get`):** `resume-handoff`, `plan-change`, `architecture-audit`
 
 ## 7. Errors
 
