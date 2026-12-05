@@ -375,6 +375,23 @@ mod unix {
         warm_up(&server);
 
         let active = Arc::new(AtomicUsize::new(0));
+        let watch_ms = std::env::var("TRACE_WATCH_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(5000);
+        if watch_ms > 0 {
+            let watch_server = Arc::clone(&server);
+            let watch_active = Arc::clone(&active);
+            let interval = Duration::from_millis(watch_ms.max(250));
+            let _ = std::thread::Builder::new()
+                .name("trace-watcher".into())
+                .spawn(move || loop {
+                    std::thread::sleep(interval);
+                    if watch_active.load(Ordering::SeqCst) > 0 {
+                        let _ = watch_server.ensure_index(Refresh::IfStale);
+                    }
+                });
+        }
         let last_activity = Arc::new(Mutex::new(Instant::now()));
         if let Some(timeout) = idle_timeout.filter(|t| !t.is_zero()) {
             let active = Arc::clone(&active);
