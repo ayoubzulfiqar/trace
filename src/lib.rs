@@ -22,6 +22,7 @@
 //! AI tools are CLIENTS of this engine through MCP, never components of it.
 
 pub mod adr;
+pub mod checkpoint;
 pub mod daemon;
 pub mod humanize;
 pub mod invariant;
