@@ -106,6 +106,14 @@ enum Commands {
         /// Pin a project root in the registered command (default: agents' working directory)
         #[arg(long)]
         root: Option<PathBuf>,
+        /// Write (or remove) the recommended trace workflow block in AGENTS.md / CLAUDE.md
+        #[arg(long)]
+        project_rules: bool,
+    },
+    /// Inspect or clear the active cross-agent execution checkpoint
+    Checkpoint {
+        #[command(subcommand)]
+        action: CheckpointAction,
     },
     /// List discovered AI agents and whether trace is configured (read-only)
     ListAgents,
@@ -121,6 +129,26 @@ enum Commands {
     },
     /// Print the man page (roff) to stdout
     Man,
+}
+
+#[derive(Subcommand)]
+enum CheckpointAction {
+    /// Show the active volatile checkpoint and uncommitted git state
+    Status {
+        /// Project root (default: discovered from the current directory)
+        root: Option<PathBuf>,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Clear the active volatile checkpoint (.trace/checkpoint.json)
+    Clear {
+        /// Project root (default: discovered from the current directory)
+        root: Option<PathBuf>,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -242,14 +270,24 @@ fn run(cli: Cli) -> Result<ExitCode> {
             dry_run,
             remove,
             root,
+            project_rules,
         } => {
             let root = root.map(|r| resolve_root(Some(r))).transpose()?;
             trace::setup::run(&trace::setup::SetupOptions {
                 dry_run,
                 remove,
                 root,
+                project_rules,
             })?;
         }
+        Commands::Checkpoint { action } => match action {
+            CheckpointAction::Status { root, json } => {
+                return checkpoint_status(&resolve_root(root)?, json)
+            }
+            CheckpointAction::Clear { root, json } => {
+                return checkpoint_clear(&resolve_root(root)?, json)
+            }
+        },
         Commands::ListAgents => trace::setup::list_agents()?,
         Commands::Service { action } => match action {
             ServiceAction::Install { root } => trace::service::install(&resolve_root(root)?)?,
@@ -398,6 +436,7 @@ fn status(root: PathBuf, as_json: bool) -> Result<ExitCode> {
     let rules = invariant::RulesConfig::load(&root);
     let decisions = trace::adr::list_decisions(&root);
     let daemon = trace::daemon::daemon_status(&root);
+    let checkpoint = trace::checkpoint::load_checkpoint(&root).ok().flatten();
     let rules_json = match &rules {
         Ok(loaded) => json!({
             "source": loaded.source.as_ref().map(|p| p.display().to_string()),
@@ -405,6 +444,16 @@ fn status(root: PathBuf, as_json: bool) -> Result<ExitCode> {
         }),
         Err(e) => json!({ "error": e }),
     };
+    let checkpoint_json = checkpoint.as_ref().map(|cp| {
+        json!({
+            "task_id": cp.task_id,
+            "goal": cp.goal,
+            "status": cp.status,
+            "vouch_status": cp.vouch_status,
+            "updated_at": cp.updated_at,
+            "last_agent": cp.last_agent,
+        })
+    });
     let report = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "root": root.display().to_string(),
@@ -415,6 +464,7 @@ fn status(root: PathBuf, as_json: bool) -> Result<ExitCode> {
         "rules": rules_json,
         "decisions": decisions.len(),
         "decisions_dir": trace::adr::decisions_dir(&root).display().to_string(),
+        "checkpoint": checkpoint_json,
         "daemon": {
             "running": daemon.running,
             "pid": daemon.pid,
@@ -451,6 +501,13 @@ fn status(root: PathBuf, as_json: bool) -> Result<ExitCode> {
         trace::adr::decisions_dir(&root).display()
     );
     println!("  Sessions:      {sessions}");
+    match &checkpoint {
+        Some(cp) => println!(
+            "  Checkpoint:    {} ({:?}, {:?}) — {}",
+            cp.task_id, cp.status, cp.vouch_status, cp.goal
+        ),
+        None => println!("  Checkpoint:    none active"),
+    }
     if daemon.running {
         let pid = daemon
             .pid
@@ -464,4 +521,112 @@ fn status(root: PathBuf, as_json: bool) -> Result<ExitCode> {
         println!("  Daemon:        not running (starts on demand with `trace serve`)");
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn checkpoint_status_value(root: &std::path::Path) -> Result<serde_json::Value> {
+    let outcome =
+        trace::checkpoint::load_checkpoint_or_quarantine(root).map_err(anyhow::Error::msg)?;
+    let git = trace::checkpoint::reconcile_with_checkpoint(root, outcome.checkpoint.as_ref());
+    Ok(json!({
+        "has_active_checkpoint": outcome.checkpoint.is_some(),
+        "checkpoint": outcome.checkpoint,
+        "recovered_corrupt_checkpoint": outcome.quarantined_corrupt,
+        "git_available": git.git_available,
+        "uncheckpointed_dirty_files": git.uncheckpointed_dirty_files,
+        "diff_summary": git.diff_summary,
+        "git_drift": git.git_drift,
+    }))
+}
+
+fn checkpoint_status(root: &std::path::Path, as_json: bool) -> Result<ExitCode> {
+    let value = checkpoint_status_value(root)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Some(moved) = value["recovered_corrupt_checkpoint"].as_str() {
+        println!("⚠ Quarantined corrupt checkpoint to {moved}");
+    }
+    if value["has_active_checkpoint"].as_bool() == Some(true) {
+        let cp = &value["checkpoint"];
+        println!(
+            "Checkpoint: {} ({}, {})",
+            cp["task_id"].as_str().unwrap_or(""),
+            cp["status"].as_str().unwrap_or(""),
+            cp["vouch_status"].as_str().unwrap_or(""),
+        );
+        println!("  Goal:       {}", cp["goal"].as_str().unwrap_or(""));
+        println!("  Updated at: {}", cp["updated_at"].as_str().unwrap_or(""));
+        if let Some(agent) = cp["last_agent"].as_str() {
+            println!("  Last agent: {agent}");
+        }
+        if let Some(next) = cp.get("next_step").filter(|v| !v.is_null()) {
+            println!(
+                "  Next step:  {} — {}",
+                next["file"].as_str().unwrap_or(""),
+                next["instruction"].as_str().unwrap_or("")
+            );
+        }
+    } else {
+        println!("No active checkpoint.");
+    }
+    if let Some(dirty) = value["uncheckpointed_dirty_files"].as_array() {
+        if !dirty.is_empty() {
+            println!("  Uncheckpointed dirty files ({}):", dirty.len());
+            for f in dirty {
+                println!(
+                    "    [{}] {}",
+                    f["git_status"].as_str().unwrap_or("?"),
+                    f["path"].as_str().unwrap_or("")
+                );
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn checkpoint_clear(root: &std::path::Path, as_json: bool) -> Result<ExitCode> {
+    let cleared = trace::checkpoint::clear_checkpoint(root).map_err(anyhow::Error::msg)?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "cleared": cleared }))?
+        );
+    } else if cleared {
+        println!("Cleared active checkpoint (.trace/checkpoint.json).");
+    } else {
+        println!("No active checkpoint to clear.");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use trace::checkpoint::{save_checkpoint, SaveCheckpointInput};
+
+    #[test]
+    fn cli_checkpoint_status_and_clear_work() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let empty = checkpoint_status_value(dir.path()).unwrap();
+        assert_eq!(empty["has_active_checkpoint"], false);
+
+        save_checkpoint(
+            dir.path(),
+            SaveCheckpointInput {
+                task_id: Some("cli-task".into()),
+                goal: Some("Verify CLI".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let active = checkpoint_status_value(dir.path()).unwrap();
+        assert_eq!(active["has_active_checkpoint"], true);
+        assert_eq!(active["checkpoint"]["task_id"], "cli-task");
+
+        assert!(trace::checkpoint::clear_checkpoint(dir.path()).unwrap());
+        let after = checkpoint_status_value(dir.path()).unwrap();
+        assert_eq!(after["has_active_checkpoint"], false);
+    }
 }
