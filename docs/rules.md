@@ -89,6 +89,11 @@ Having no rules file is fine — trace just allows everything. A file that exist
 | `required_imports` | list | no | Imports these files must have |
 | `forbidden_symbols` | list | no | Symbols these files must not define, import or call |
 | `frozen` | boolean | no | These files must not be modified at all |
+| `allowed_importers` | list | no | Glob(s) of files permitted to import files matching `target_path` |
+| `max_lines` | integer | no | Maximum line count allowed for matching files |
+| `max_symbols` | integer | no | Maximum symbol count allowed for matching files |
+| `forbid_cycles` | boolean | no | Forbid circular imports involving matching files |
+| `forbidden_patterns` | list | no | Regex patterns forbidden in matching file content |
 | `message` | string | no | The explanation shown with the violation — write this one |
 | `severity` | string | no | `deny` (default), `warn` or `info` |
 | `tags` | list | no | Free-form labels for your own grouping |
