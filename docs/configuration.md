@@ -37,6 +37,7 @@ An empty `trace.toml` is a valid way to say "the project starts here", which is 
 |---|---|---|
 | `TRACE_ROOT` | discovered | The project root, when the working directory cannot be trusted |
 | `TRACE_REFRESH_MS` | `1500` | How stale the index may be before a query refreshes it |
+| `TRACE_WATCH_MS` | `5000` | Daemon background watcher interval while clients are connected (`0` disables) |
 | `TRACE_HOME` | `~/.trace` | Where sockets, logs and the agent registry live |
 | `TRACE_NO_DAEMON` | unset | Any non-empty value except `0` makes `trace serve` serve in-process |
 | `TRACE_ALLOW_BROAD_ROOT` | unset | Set to `1` to allow indexing a home directory or `/` |
@@ -114,14 +115,14 @@ The install script takes its settings from the environment:
 
 | Variable | Default | Effect |
 |---|---|---|
-| `TRACE_VERSION` | latest | Install a specific release, e.g. `2.8.0` |
+| `TRACE_VERSION` | latest | Install a specific release, e.g. `2.9.0` |
 | `TRACE_INSTALL_DIR` | `/usr/local/bin`, else `~/.local/bin` | Where the binary goes |
 | `TRACE_PACKAGE=1` | unset | On Linux, install the native `.deb`/`.rpm`/`.pkg.tar.zst` instead of a portable binary |
 | `TRACE_NO_SETUP=1` | unset | Do not run `trace setup` afterwards |
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ayoubzulfiqar/trace/main/install.sh \
-  | TRACE_VERSION=2.8.0 TRACE_INSTALL_DIR=$HOME/bin TRACE_NO_SETUP=1 sh
+  | TRACE_VERSION=2.9.0 TRACE_INSTALL_DIR=$HOME/bin TRACE_NO_SETUP=1 sh
 ```
 
 Every download is checked against the release's SHA-256 checksum before it is installed.
