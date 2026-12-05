@@ -83,6 +83,12 @@ enum Commands {
         /// Also fail on warnings
         #[arg(long)]
         strict: bool,
+        /// Also check for circular module imports
+        #[arg(long)]
+        cycles: bool,
+        /// Stamp vouch_status on the active checkpoint based on the check result
+        #[arg(long)]
+        vouch: bool,
         /// Machine-readable output
         #[arg(long)]
         json: bool,
@@ -94,6 +100,30 @@ enum Commands {
         /// Machine-readable output
         #[arg(long)]
         json: bool,
+    },
+    /// Initialize trace in a repository (scan, starter architectural rules, project agent rules)
+    Init {
+        /// Project root (default: discovered from the current directory)
+        root: Option<PathBuf>,
+        /// Preview changes without writing files
+        #[arg(long)]
+        dry_run: bool,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Diagnose project root, index cache, checkpoint health, rules, git and agent setup
+    Doctor {
+        /// Project root (default: discovered from the current directory)
+        root: Option<PathBuf>,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage execution history in .trace/trace.db
+    History {
+        #[command(subcommand)]
+        action: HistoryAction,
     },
     /// Register trace with installed AI agents
     Setup {
@@ -141,8 +171,39 @@ enum CheckpointAction {
         #[arg(long)]
         json: bool,
     },
+    /// List active and parked checkpoints
+    List {
+        /// Project root (default: discovered from the current directory)
+        root: Option<PathBuf>,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify the active checkpoint against architectural rules and syntax parsing
+    Vouch {
+        /// Project root (default: discovered from the current directory)
+        root: Option<PathBuf>,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
     /// Clear the active volatile checkpoint (.trace/checkpoint.json)
     Clear {
+        /// Project root (default: discovered from the current directory)
+        root: Option<PathBuf>,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum HistoryAction {
+    /// Prune recorded sessions and events older than N days
+    Prune {
+        /// Retention window in days
+        #[arg(long, default_value_t = 30)]
+        days: u64,
         /// Project root (default: discovered from the current directory)
         root: Option<PathBuf>,
         /// Machine-readable output
@@ -263,9 +324,22 @@ fn run(cli: Cli) -> Result<ExitCode> {
             files,
             root,
             strict,
+            cycles,
+            vouch,
             json,
-        } => return check(resolve_root(root)?, files, strict, json),
+        } => return check(resolve_root(root)?, files, strict, cycles, vouch, json),
         Commands::Status { root, json } => return status(resolve_root(root)?, json),
+        Commands::Init {
+            root,
+            dry_run,
+            json,
+        } => return init_cmd(resolve_root(root)?, dry_run, json),
+        Commands::Doctor { root, json } => return doctor(resolve_root(root)?, json),
+        Commands::History { action } => match action {
+            HistoryAction::Prune { days, root, json } => {
+                return history_prune(resolve_root(root)?, days, json)
+            }
+        },
         Commands::Setup {
             dry_run,
             remove,
@@ -283,6 +357,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Checkpoint { action } => match action {
             CheckpointAction::Status { root, json } => {
                 return checkpoint_status(&resolve_root(root)?, json)
+            }
+            CheckpointAction::List { root, json } => {
+                return checkpoint_list(&resolve_root(root)?, json)
+            }
+            CheckpointAction::Vouch { root, json } => {
+                return checkpoint_vouch(&resolve_root(root)?, json)
             }
             CheckpointAction::Clear { root, json } => {
                 return checkpoint_clear(&resolve_root(root)?, json)
@@ -357,7 +437,14 @@ fn scan(root: PathBuf, full: bool, reset: bool, as_json: bool) -> Result<ExitCod
     Ok(ExitCode::SUCCESS)
 }
 
-fn check(root: PathBuf, files: Vec<String>, strict: bool, as_json: bool) -> Result<ExitCode> {
+fn check(
+    root: PathBuf,
+    files: Vec<String>,
+    strict: bool,
+    check_cycles: bool,
+    vouch: bool,
+    as_json: bool,
+) -> Result<ExitCode> {
     let cwd = std::env::current_dir()?;
     let planned: Vec<PlannedFile> = if files.is_empty() {
         trace::scan::collect_files(&root)
@@ -380,9 +467,37 @@ fn check(root: PathBuf, files: Vec<String>, strict: bool, as_json: bool) -> Resu
             .collect()
     };
     let result = invariant::eval_plan(&root, &planned);
-    let failed = !result.allowed || (strict && result.warnings > 0);
+    let cycles = if check_cycles {
+        let server = Server::new(root.clone());
+        server.graph_cycles().map_err(anyhow::Error::msg)?
+    } else {
+        Vec::new()
+    };
+    let failed = !result.allowed || (strict && result.warnings > 0) || !cycles.is_empty();
+
+    if vouch {
+        if let Ok(Some(_)) = trace::checkpoint::load_checkpoint(&root) {
+            let status = if failed {
+                trace::checkpoint::VouchStatus::Failed
+            } else {
+                trace::checkpoint::VouchStatus::Vouched
+            };
+            let _ = trace::checkpoint::save_checkpoint(
+                &root,
+                trace::checkpoint::SaveCheckpointInput {
+                    vouch_status: Some(status),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&result)?);
+        let mut out = serde_json::to_value(&result)?;
+        if check_cycles {
+            out["cycles"] = json!(cycles);
+        }
+        println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
         for v in &result.violations {
             let location = match v.line {
@@ -405,20 +520,28 @@ fn check(root: PathBuf, files: Vec<String>, strict: bool, as_json: bool) -> Resu
                 v.rule_id, v.detail
             );
         }
+        for cycle in &cycles {
+            println!("cycle: {}", cycle.join(" -> "));
+        }
         for rejected in &result.rejected_files {
             eprintln!("skipped: {rejected}");
         }
-        if result.rules_loaded == 0 && result.config_error.is_none() {
+        if result.rules_loaded == 0 && result.config_error.is_none() && !check_cycles {
             println!("No architectural rules defined (.architectural-rules.json/.yaml or [[rules]] in trace.toml).");
         } else {
             println!(
-                "{}: {} error(s), {} warning(s), {} info across {} file(s) and {} rule(s)",
+                "{}: {} error(s), {} warning(s), {} info across {} file(s) and {} rule(s){}",
                 if failed { "FAILED" } else { "OK" },
                 result.errors,
                 result.warnings,
                 result.infos,
                 result.files_evaluated,
-                result.rules_loaded
+                result.rules_loaded,
+                if check_cycles {
+                    format!(", {} cycle(s)", cycles.len())
+                } else {
+                    String::new()
+                }
             );
         }
     }
@@ -433,6 +556,7 @@ fn status(root: PathBuf, as_json: bool) -> Result<ExitCode> {
     let server = Server::new(root.clone());
     let blocked = server.blocked_reason().map(str::to_string);
     let (indexed_files, sessions) = server.store_counts();
+    let cp_stats = server.checkpoint_stats();
     let rules = invariant::RulesConfig::load(&root);
     let decisions = trace::adr::list_decisions(&root);
     let daemon = trace::daemon::daemon_status(&root);
@@ -452,6 +576,7 @@ fn status(root: PathBuf, as_json: bool) -> Result<ExitCode> {
             "vouch_status": cp.vouch_status,
             "updated_at": cp.updated_at,
             "last_agent": cp.last_agent,
+            "handoff_count": cp.handoff_count,
         })
     });
     let report = json!({
@@ -461,6 +586,7 @@ fn status(root: PathBuf, as_json: bool) -> Result<ExitCode> {
         "state_dir": root.join(".trace").display().to_string(),
         "indexed_files": indexed_files,
         "sessions": sessions,
+        "checkpoint_stats": cp_stats,
         "rules": rules_json,
         "decisions": decisions.len(),
         "decisions_dir": trace::adr::decisions_dir(&root).display().to_string(),
@@ -500,7 +626,10 @@ fn status(root: PathBuf, as_json: bool) -> Result<ExitCode> {
         decisions.len(),
         trace::adr::decisions_dir(&root).display()
     );
-    println!("  Sessions:      {sessions}");
+    println!(
+        "  Sessions:      {sessions} (completed checkpoints: {}, handoffs: {})",
+        cp_stats.completed_tasks, cp_stats.total_handoffs
+    );
     match &checkpoint {
         Some(cp) => println!(
             "  Checkpoint:    {} ({:?}, {:?}) — {}",
@@ -585,6 +714,224 @@ fn checkpoint_status(root: &std::path::Path, as_json: bool) -> Result<ExitCode> 
     Ok(ExitCode::SUCCESS)
 }
 
+fn checkpoint_list(root: &std::path::Path, as_json: bool) -> Result<ExitCode> {
+    let items = trace::checkpoint::list_checkpoints(root).map_err(anyhow::Error::msg)?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "total": items.len(), "checkpoints": items }))?
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    if items.is_empty() {
+        println!("No checkpoints found.");
+        return Ok(ExitCode::SUCCESS);
+    }
+    for item in items {
+        let marker = if item.active { "*" } else { " " };
+        println!(
+            "{marker} {} ({:?}, {:?}, handoffs={}) — {}",
+            item.task_id, item.status, item.vouch_status, item.handoff_count, item.goal
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn checkpoint_vouch(root: &std::path::Path, as_json: bool) -> Result<ExitCode> {
+    let report = trace::checkpoint::vouch_checkpoint(root).map_err(anyhow::Error::msg)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Checkpoint '{}': {:?} ({} file(s), {} error(s), {} warning(s), {} parse error(s))",
+            report.task_id,
+            report.vouch_status,
+            report.files_checked,
+            report.errors,
+            report.warnings,
+            report.parse_errors
+        );
+        for reason in &report.failure_reasons {
+            println!("  - {reason}");
+        }
+    }
+    Ok(if report.allowed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+fn history_prune(root: PathBuf, days: u64, as_json: bool) -> Result<ExitCode> {
+    let server = Server::new(root);
+    let max_age_ms = (days as i64).saturating_mul(86_400_000);
+    let pruned = server
+        .prune_history(max_age_ms)
+        .map_err(anyhow::Error::msg)?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "pruned_sessions": pruned, "days": days }))?
+        );
+    } else {
+        println!("Pruned {pruned} session(s) older than {days} day(s).");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn doctor_report(root: &std::path::Path) -> serde_json::Value {
+    let server = Server::new(root.to_path_buf());
+    let blocked = server.blocked_reason().map(str::to_string);
+    let (indexed_files, sessions) = server.store_counts();
+    let cp_stats = server.checkpoint_stats();
+    let rules = invariant::RulesConfig::load(root);
+    let cp_outcome = trace::checkpoint::load_checkpoint_or_quarantine(root);
+    let git = trace::checkpoint::reconcile_with_checkpoint(
+        root,
+        cp_outcome.as_ref().ok().and_then(|o| o.checkpoint.as_ref()),
+    );
+    let daemon = trace::daemon::daemon_status(root);
+    let trace_dir_ok = root.join(".trace").is_dir();
+    let rules_ok = rules.is_ok();
+    let cp_ok = cp_outcome
+        .as_ref()
+        .is_ok_and(|o| o.quarantined_corrupt.is_none());
+    let healthy = blocked.is_none() && rules_ok && cp_ok;
+
+    json!({
+        "healthy": healthy,
+        "root": root.display().to_string(),
+        "blocked": blocked,
+        "trace_dir_present": trace_dir_ok,
+        "indexed_files": indexed_files,
+        "sessions": sessions,
+        "checkpoint_stats": cp_stats,
+        "rules_valid": rules_ok,
+        "rules_error": rules.as_ref().err(),
+        "checkpoint_valid": cp_ok,
+        "active_checkpoint": cp_outcome.as_ref().ok().and_then(|o| o.checkpoint.as_ref().map(|c| c.task_id.clone())),
+        "git_available": git.git_available,
+        "uncheckpointed_dirty_files": git.uncheckpointed_dirty_files.len(),
+        "daemon_running": daemon.running,
+    })
+}
+
+fn doctor(root: PathBuf, as_json: bool) -> Result<ExitCode> {
+    let report = doctor_report(&root);
+    let healthy = report["healthy"].as_bool() == Some(true);
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "trace doctor — {}",
+            if healthy { "OK" } else { "ISSUES FOUND" }
+        );
+        println!("  Root:       {}", report["root"].as_str().unwrap_or(""));
+        println!("  Index:      {} file(s)", report["indexed_files"]);
+        println!(
+            "  Rules:      {}",
+            if report["rules_valid"].as_bool() == Some(true) {
+                "valid"
+            } else {
+                report["rules_error"].as_str().unwrap_or("invalid")
+            }
+        );
+        println!(
+            "  Checkpoint: {}",
+            report["active_checkpoint"]
+                .as_str()
+                .unwrap_or("none active")
+        );
+        println!(
+            "  Git:        {} ({} dirty)",
+            if report["git_available"].as_bool() == Some(true) {
+                "available"
+            } else {
+                "not a git repo"
+            },
+            report["uncheckpointed_dirty_files"]
+        );
+        println!(
+            "  Daemon:     {}",
+            if report["daemon_running"].as_bool() == Some(true) {
+                "running"
+            } else {
+                "not running"
+            }
+        );
+    }
+    Ok(if healthy {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+fn init_project(root: &std::path::Path, dry_run: bool) -> Result<serde_json::Value> {
+    let server = Server::new(root.to_path_buf());
+    if let Some(reason) = server.blocked_reason() {
+        bail!("{reason}");
+    }
+    let scan_stats = if dry_run {
+        None
+    } else {
+        server
+            .ensure_index(Refresh::Now)
+            .map_err(anyhow::Error::msg)?
+    };
+
+    let existing_rules = invariant::RulesConfig::load(root).map_err(anyhow::Error::msg)?;
+    let mut rules_written = None;
+    if existing_rules.source.is_none() {
+        let suggested = invariant::suggest_rules(root);
+        let rules_path = root.join(".architectural-rules.json");
+        if !suggested.rules.is_empty() && !dry_run {
+            let content = serde_json::to_string_pretty(&suggested)?;
+            std::fs::write(&rules_path, format!("{content}\n"))?;
+        }
+        if !suggested.rules.is_empty() {
+            rules_written = Some(json!({
+                "path": rules_path.display().to_string(),
+                "rules_count": suggested.rules.len(),
+                "dry_run": dry_run,
+            }));
+        }
+    }
+
+    let (rules_file, change) = trace::setup::apply_project_rules(root, dry_run, false)?;
+    Ok(json!({
+        "root": root.display().to_string(),
+        "dry_run": dry_run,
+        "scan": scan_stats,
+        "suggested_rules": rules_written,
+        "project_rules_file": rules_file.display().to_string(),
+        "project_rules_change": format!("{change:?}"),
+    }))
+}
+
+fn init_cmd(root: PathBuf, dry_run: bool, as_json: bool) -> Result<ExitCode> {
+    let result = init_project(&root, dry_run)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else {
+        println!("Initialized trace in {}", root.display());
+        if let Some(r) = result.get("suggested_rules").filter(|v| !v.is_null()) {
+            println!(
+                "  Starter rules: {} ({} rule(s))",
+                r["path"].as_str().unwrap_or(""),
+                r["rules_count"]
+            );
+        }
+        println!(
+            "  Agent rules:   {} ({})",
+            result["project_rules_file"].as_str().unwrap_or(""),
+            result["project_rules_change"].as_str().unwrap_or("")
+        );
+        println!("  Next: run `trace setup` to register trace with your installed AI agents.");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn checkpoint_clear(root: &std::path::Path, as_json: bool) -> Result<ExitCode> {
     let cleared = trace::checkpoint::clear_checkpoint(root).map_err(anyhow::Error::msg)?;
     if as_json {
@@ -628,5 +975,29 @@ mod tests {
         assert!(trace::checkpoint::clear_checkpoint(dir.path()).unwrap());
         let after = checkpoint_status_value(dir.path()).unwrap();
         assert_eq!(after["has_active_checkpoint"], false);
+    }
+
+    #[test]
+    fn cli_doctor_and_init_project_work() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("src/controllers")).unwrap();
+        std::fs::create_dir_all(dir.path().join("src/db")).unwrap();
+        std::fs::create_dir_all(dir.path().join("src/services")).unwrap();
+        std::fs::write(dir.path().join("src/db/pool.rs"), "pub fn q() {}\n").unwrap();
+        std::fs::write(
+            dir.path().join("src/controllers/api.rs"),
+            "pub fn index() {}\n",
+        )
+        .unwrap();
+
+        let init_res = init_project(dir.path(), false).unwrap();
+        assert!(dir.path().join(".architectural-rules.json").is_file());
+        assert!(dir.path().join("AGENTS.md").is_file());
+        assert!(init_res["suggested_rules"]["rules_count"].as_u64().unwrap() >= 1);
+
+        let doc = doctor_report(dir.path());
+        assert_eq!(doc["healthy"], true);
+        assert_eq!(doc["rules_valid"], true);
+        assert!(doc["indexed_files"].as_u64().unwrap() >= 2);
     }
 }
