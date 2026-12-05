@@ -3,6 +3,7 @@
 //! Tools, by phase:
 //! - Phase 1 (structure): `get_symbol_outline`, `find_symbol`, `find_callers`,
 //!   `find_callees`, `get_imports`, `find_importers`, `list_routes`,
+//!   `find_impact`, `find_cycles`, `get_repo_overview`,
 //!   `scan_repo`, `scan_incremental`
 //! - Phase 2 (guardrails): `eval_plan`, `list_rules`
 //! - Phase 3 (decisions): `search_decisions`, `record_decision`
@@ -24,7 +25,7 @@ use crate::invariant::{self, PlannedFile};
 use crate::model::{DecisionStatus, HistoricalEvent, SessionRecord, TouchedFileRecord};
 use crate::root::{is_broad_root, resolve_in_root};
 use crate::scan::{self, ScanStats};
-use crate::store::TraceStore;
+use crate::store::{CheckpointCompletionRecord, TraceStore};
 use crate::structural::{
     call_targets, extract_with_lang, path_has_prefix, CallMatch, Resolver, StructuralGraph, Symbol,
     SymbolKind, SymbolQuery, MAX_FILE_BYTES,
@@ -305,6 +306,23 @@ impl Server {
         )
     }
 
+    /// Cross-agent checkpoint completion and handoff statistics.
+    pub fn checkpoint_stats(&self) -> crate::store::CheckpointStats {
+        lock(&self.store).checkpoint_stats().unwrap_or_default()
+    }
+
+    /// Prune sessions and events older than `max_age_ms`.
+    pub fn prune_history(&self, max_age_ms: i64) -> Result<usize, String> {
+        lock(&self.store)
+            .prune_history(max_age_ms)
+            .map_err(|e| format!("failed to prune history: {e}"))
+    }
+
+    /// Circular import chains across the repository.
+    pub fn graph_cycles(&self) -> Result<Vec<Vec<String>>, String> {
+        Ok(self.graph()?.find_cycles())
+    }
+
     /// A fresh-enough read view of the graph.
     fn graph(&self) -> Result<RwLockReadGuard<'_, StructuralGraph>, String> {
         self.ensure_index(Refresh::IfStale)?;
@@ -407,7 +425,11 @@ impl Server {
                 }
                 Ok(json!({
                     "protocolVersion": version,
-                    "capabilities": { "tools": { "listChanged": false } },
+                    "capabilities": {
+                        "tools": { "listChanged": false },
+                        "resources": { "subscribe": false, "listChanged": false },
+                        "prompts": { "listChanged": false },
+                    },
                     "serverInfo": {
                         "name": SERVER_NAME,
                         "title": "trace — architectural memory engine",
@@ -440,9 +462,22 @@ impl Server {
                 })?;
                 Ok(self.call_tool(tool, session, args))
             }
-            "resources/list" => Ok(json!({ "resources": [] })),
+            "resources/list" => Ok(json!({ "resources": list_resources() })),
+            "resources/read" => {
+                let uri = params.get("uri").and_then(Value::as_str).ok_or_else(|| {
+                    RpcError::new(INVALID_PARAMS, "resources/read requires a string 'uri'")
+                })?;
+                self.read_resource(uri)
+            }
             "resources/templates/list" => Ok(json!({ "resourceTemplates": [] })),
-            "prompts/list" => Ok(json!({ "prompts": [] })),
+            "prompts/list" => Ok(json!({ "prompts": list_prompts() })),
+            "prompts/get" => {
+                let name = params.get("name").and_then(Value::as_str).ok_or_else(|| {
+                    RpcError::new(INVALID_PARAMS, "prompts/get requires a string 'name'")
+                })?;
+                let args = params.get("arguments").and_then(Value::as_object);
+                get_prompt(name, args)
+            }
             _ => Err(RpcError::new(
                 METHOD_NOT_FOUND,
                 format!("Method not found: {method}"),
@@ -587,6 +622,33 @@ static TOOLS: &[ToolSpec] = &[
         handler: tool_list_routes,
     },
     ToolSpec {
+        name: "find_impact",
+        title: "Find impact",
+        description: "Transitive blast radius of a symbol or repository file: impacted files, callers, and HTTP routes up to N hops.",
+        read_only: true,
+        idempotent: true,
+        schema: schema_find_impact,
+        handler: tool_find_impact,
+    },
+    ToolSpec {
+        name: "find_cycles",
+        title: "Find import cycles",
+        description: "Detect circular import chains across repository files.",
+        read_only: true,
+        idempotent: true,
+        schema: schema_find_cycles,
+        handler: tool_find_cycles,
+    },
+    ToolSpec {
+        name: "get_repo_overview",
+        title: "Repository overview",
+        description: "High-level codebase map: directory module breakdown, language counts, and most-imported hub files.",
+        read_only: true,
+        idempotent: true,
+        schema: schema_repo_overview,
+        handler: tool_repo_overview,
+    },
+    ToolSpec {
         name: "eval_plan",
         title: "Evaluate change plan",
         description: "Check files you intend to create or modify against the project's architectural rules (.architectural-rules.json/.yaml or trace.toml). Pass paths, or {path, content} objects to check proposed content. Returns violations and whether the plan is allowed.",
@@ -652,7 +714,7 @@ static TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "trace_checkpoint",
         title: "Execution checkpoint",
-        description: "Volatile cross-agent checkpoint (.trace/checkpoint.json): 'resume' at session start (loads checkpoint, codebase/rule context, and git uncommitted changes), 'save' incrementally after each edit/test run, 'complete' when verified to record into permanent history and clear.",
+        description: "Volatile cross-agent checkpoint (.trace/checkpoint.json): 'resume' at session start (loads checkpoint, codebase/rule/ADR context, dirty git hunks/violations), 'save' incrementally after each edit/test run, 'vouch' to verify rules/syntax, 'list' to list parked/active tasks, 'complete' when verified to record into permanent history and clear.",
         read_only: false,
         idempotent: false,
         schema: schema_checkpoint,
@@ -879,12 +941,42 @@ fn schema_file_history() -> Value {
     })
 }
 
+fn schema_find_impact() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "target": { "type": "string", "description": "Symbol name or repository file path" },
+            "depth": { "type": "integer", "minimum": 1, "maximum": 6, "default": 3, "description": "Maximum hop depth" },
+        },
+        "required": ["target"],
+    })
+}
+
+fn schema_find_cycles() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "path_prefix": { "type": "string", "description": "Only cycles touching files under this path" },
+            "limit": limit_prop(50, 200),
+        },
+    })
+}
+
+fn schema_repo_overview() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "max_dirs": limit_prop(20, 100),
+        },
+    })
+}
+
 fn schema_checkpoint() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "action": { "type": "string", "enum": ["save", "resume", "complete"], "description": "Checkpoint lifecycle action" },
-            "task_id": { "type": "string", "description": "Task slug or identifier (auto-generated if omitted on first save)" },
+            "action": { "type": "string", "enum": ["save", "resume", "complete", "list", "vouch"], "description": "Checkpoint lifecycle action" },
+            "task_id": { "type": "string", "description": "Task slug or identifier (auto-generated on new save; selects task on resume)" },
             "goal": { "type": "string", "description": "Concise task goal (required when starting a new checkpoint)" },
             "status": { "type": "string", "enum": ["in_progress", "blocked", "completed"] },
             "last_agent": { "type": "string", "description": "Agent/model identifier (defaults to MCP client name)" },
@@ -1319,6 +1411,214 @@ fn tool_list_routes(s: &Server, _: &Session, a: &Args) -> ToolResult {
         .map(|r| json!({ "method": r.method, "path": r.path, "handler": r.handler, "file": r.file, "line": r.line }))
         .collect();
     Ok(json!({ "total": total, "truncated": total > limit, "routes": items }))
+}
+
+fn tool_find_impact(s: &Server, _: &Session, a: &Args) -> ToolResult {
+    let raw = a.required_str("target")?.trim();
+    let depth = a.limit("depth", 3, 6)?;
+    let graph = s.graph()?;
+    let target = resolve_in_root(&s.root, raw)
+        .ok()
+        .map(|r| r.rel)
+        .filter(|rel| !rel.is_empty() && graph.contains_file(rel))
+        .unwrap_or_else(|| raw.to_string());
+    let report = graph.find_impact(&target, depth);
+    serde_json::to_value(report).map_err(|e| e.to_string())
+}
+
+fn tool_find_cycles(s: &Server, _: &Session, a: &Args) -> ToolResult {
+    let prefix = a.opt_str("path_prefix")?.map(crate::model::normalize_rel);
+    let limit = a.limit("limit", 50, 200)?;
+    let graph = s.graph()?;
+    let mut cycles = graph.find_cycles();
+    if let Some(p) = prefix.as_deref() {
+        cycles.retain(|c| c.iter().any(|f| path_has_prefix(f, p)));
+    }
+    let total = cycles.len();
+    cycles.truncate(limit);
+    Ok(json!({ "total": total, "truncated": total > limit, "cycles": cycles }))
+}
+
+fn tool_repo_overview(s: &Server, _: &Session, a: &Args) -> ToolResult {
+    let max_dirs = a.limit("max_dirs", 20, 100)?;
+    let graph = s.graph()?;
+    let overview = graph.repo_overview(max_dirs);
+    serde_json::to_value(overview).map_err(|e| e.to_string())
+}
+
+fn list_resources() -> Vec<Value> {
+    vec![
+        json!({
+            "uri": "trace://checkpoint",
+            "name": "Active checkpoint",
+            "description": "Volatile cross-agent checkpoint and git reconciliation state",
+            "mimeType": "application/json",
+        }),
+        json!({
+            "uri": "trace://rules",
+            "name": "Architectural rules",
+            "description": "Loaded architectural guardrails for this repository",
+            "mimeType": "application/json",
+        }),
+        json!({
+            "uri": "trace://routes",
+            "name": "HTTP routes",
+            "description": "Extracted HTTP endpoints across the codebase",
+            "mimeType": "application/json",
+        }),
+        json!({
+            "uri": "trace://overview",
+            "name": "Repository overview",
+            "description": "Directory module summary, language breakdown, and top hubs",
+            "mimeType": "application/json",
+        }),
+        json!({
+            "uri": "trace://decisions",
+            "name": "Accepted ADRs",
+            "description": "Accepted Architecture Decision Records in this repository",
+            "mimeType": "application/json",
+        }),
+    ]
+}
+
+impl Server {
+    fn read_resource(&self, uri: &str) -> Result<Value, RpcError> {
+        if let Some(reason) = &self.blocked {
+            return Err(RpcError::new(INVALID_REQUEST, reason.clone()));
+        }
+        let body = match uri {
+            "trace://checkpoint" => {
+                let outcome = checkpoint::load_checkpoint_or_quarantine(&self.root)
+                    .map_err(|e| RpcError::new(INTERNAL_ERROR, e))?;
+                let git =
+                    checkpoint::reconcile_with_checkpoint(&self.root, outcome.checkpoint.as_ref());
+                json!({
+                    "has_active_checkpoint": outcome.checkpoint.is_some(),
+                    "checkpoint": outcome.checkpoint,
+                    "git": git,
+                })
+            }
+            "trace://rules" => {
+                let (rules, source) = invariant::rules_for_path(&self.root, None)
+                    .map_err(|e| RpcError::new(INTERNAL_ERROR, e))?;
+                json!({
+                    "source": source.map(|p| p.display().to_string()),
+                    "rules": rules,
+                })
+            }
+            "trace://routes" => {
+                let graph = self.graph().map_err(|e| RpcError::new(INTERNAL_ERROR, e))?;
+                let routes: Vec<_> = graph.routes().take(500).collect();
+                json!({ "routes": routes })
+            }
+            "trace://overview" => {
+                let graph = self.graph().map_err(|e| RpcError::new(INTERNAL_ERROR, e))?;
+                serde_json::to_value(graph.repo_overview(30))
+                    .map_err(|e| RpcError::new(INTERNAL_ERROR, e.to_string()))?
+            }
+            "trace://decisions" => {
+                let hits = adr::search(
+                    &self.root,
+                    &SearchOptions {
+                        query: "",
+                        status: Some("accepted"),
+                        limit: 50,
+                    },
+                );
+                let items: Vec<_> = hits.into_iter().map(|(r, _)| r).collect();
+                json!({ "decisions": items })
+            }
+            _ => {
+                return Err(RpcError::new(
+                    INVALID_PARAMS,
+                    format!("Unknown resource URI: {uri}"),
+                ))
+            }
+        };
+        let text = serde_json::to_string_pretty(&body)
+            .map_err(|e| RpcError::new(INTERNAL_ERROR, e.to_string()))?;
+        Ok(json!({
+            "contents": [{
+                "uri": uri,
+                "mimeType": "application/json",
+                "text": text,
+            }]
+        }))
+    }
+}
+
+fn list_prompts() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "resume-handoff",
+            "description": "Resume an interrupted task from trace_checkpoint with git lockout reconciliation",
+            "arguments": [{ "name": "task_id", "description": "Optional specific task_id to resume", "required": false }],
+        }),
+        json!({
+            "name": "plan-change",
+            "description": "Inspect blast radius, ADRs, and architectural rules before editing",
+            "arguments": [{ "name": "target", "description": "File or symbol to modify", "required": true }],
+        }),
+        json!({
+            "name": "architecture-audit",
+            "description": "Audit repo overview, circular imports, and architectural rules",
+            "arguments": [],
+        }),
+    ]
+}
+
+fn get_prompt(name: &str, args: Option<&Map<String, Value>>) -> Result<Value, RpcError> {
+    let text = match name {
+        "resume-handoff" => {
+            let task = args
+                .and_then(|a| a.get("task_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty());
+            match task {
+                Some(id) => format!(
+                    "Call `trace_checkpoint` with `{{\"action\": \"resume\", \"task_id\": \"{id}\"}}`. \
+                     Inspect `uncheckpointed_dirty_files`, `dirty_violations`, `dead_ends`, and `next_step` before editing any file, \
+                     then call `trace_checkpoint` (`action: \"save\"`) incrementally after each edit/test run."
+                ),
+                None => "Call `trace_checkpoint` with `{\"action\": \"resume\"}`. \
+                         Inspect `uncheckpointed_dirty_files`, `dirty_violations`, `dead_ends`, and `next_step` before editing any file, \
+                         and call `trace_checkpoint` (`action: \"save\"`) incrementally after each edit/test run."
+                    .to_string(),
+            }
+        }
+        "plan-change" => {
+            let target = args
+                .and_then(|a| a.get("target"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    RpcError::new(INVALID_PARAMS, "prompt 'plan-change' requires 'target'")
+                })?;
+            format!(
+                "Before editing `{target}`: 1) call `find_impact` on `{target}`, \
+                 2) call `search_decisions` for related ADRs, \
+                 3) call `eval_plan` with your intended edits, and \
+                 4) save progress with `trace_checkpoint` (`action: \"save\"`)."
+            )
+        }
+        "architecture-audit" => {
+            "Call `get_repo_overview`, `find_cycles`, and `list_rules` to audit module boundaries, circular imports, and architectural invariants."
+                .to_string()
+        }
+        _ => {
+            return Err(RpcError::new(
+                INVALID_PARAMS,
+                format!("Unknown prompt: {name}"),
+            ))
+        }
+    };
+    Ok(json!({
+        "description": format!("trace workflow prompt: {name}"),
+        "messages": [{
+            "role": "user",
+            "content": { "type": "text", "text": text }
+        }]
+    }))
 }
 
 fn tool_scan(s: &Server, mode: Refresh) -> ToolResult {
@@ -1820,6 +2120,53 @@ fn attach_dirty_eval(out: &mut Value, root: &Path, dirty: &[checkpoint::DirtyFil
     }
 }
 
+fn dirty_symbols_for_hunks(s: &Server, hunks: &[checkpoint::DirtyHunkRange]) -> Vec<Value> {
+    if hunks.is_empty() {
+        return Vec::new();
+    }
+    let mut by_file: HashMap<String, Vec<&checkpoint::DirtyHunkRange>> = HashMap::new();
+    for h in hunks {
+        by_file.entry(h.file.clone()).or_default().push(h);
+    }
+    let mut hits = Vec::new();
+    let mut seen = HashSet::new();
+    for (file, file_hunks) in by_file {
+        let symbols = if let (Some(lang), Ok(resolved)) =
+            (Lang::from_path(&file), resolve_in_root(&s.root, &file))
+        {
+            read_source(&resolved.abs, &resolved.rel)
+                .map(|text| extract_with_lang(&resolved.rel, lang, &text).symbols)
+                .unwrap_or_default()
+        } else if let Ok(graph) = s.graph() {
+            graph
+                .file(&file)
+                .map(|f| f.facts.symbols.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        for h in file_hunks {
+            let hunk_end = h.start_line.saturating_add(h.line_count.saturating_sub(1));
+            for sym in &symbols {
+                let sym_end = sym.end_line.max(sym.line);
+                if sym.line <= hunk_end && sym_end >= h.start_line {
+                    let key = (file.clone(), sym.qualified_name(), sym.line);
+                    if seen.insert(key) {
+                        hits.push(json!({
+                            "file": file,
+                            "symbol": sym.qualified_name(),
+                            "kind": sym.kind,
+                            "line": sym.line,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    hits.truncate(20);
+    hits
+}
+
 fn resume_decisions_context(root: &Path, goal: &str) -> Vec<Value> {
     adr::search(
         root,
@@ -1896,8 +2243,15 @@ fn tool_checkpoint(s: &Server, session: &Session, a: &Args) -> ToolResult {
             }))
         }
         "resume" => {
-            let outcome = checkpoint::load_checkpoint_or_quarantine(&s.root)?;
+            let outcome = match a.opt_str("task_id")? {
+                Some(id) => checkpoint::load_task_checkpoint(&s.root, id)?,
+                None => checkpoint::load_checkpoint_or_quarantine(&s.root)?,
+            };
             let git = checkpoint::reconcile_with_checkpoint(&s.root, outcome.checkpoint.as_ref());
+            let (hunk_preview, hunk_ranges) =
+                checkpoint::dirty_hunk_preview(&s.root, &git.uncheckpointed_dirty_files);
+            let dirty_symbols = dirty_symbols_for_hunks(s, &hunk_ranges);
+
             let Some(cp) = outcome.checkpoint else {
                 let mut out = json!({
                     "has_active_checkpoint": false,
@@ -1907,6 +2261,12 @@ fn tool_checkpoint(s: &Server, session: &Session, a: &Args) -> ToolResult {
                 });
                 if !git.diff_summary.is_empty() {
                     out["diff_summary"] = json!(git.diff_summary);
+                }
+                if !hunk_preview.is_empty() {
+                    out["dirty_diff_preview"] = json!(hunk_preview);
+                }
+                if !dirty_symbols.is_empty() {
+                    out["dirty_symbols"] = json!(dirty_symbols);
                 }
                 if let Some(moved) = outcome.quarantined_corrupt {
                     out["recovered_corrupt_checkpoint"] = json!(moved);
@@ -1945,6 +2305,12 @@ fn tool_checkpoint(s: &Server, session: &Session, a: &Args) -> ToolResult {
             if !git.diff_summary.is_empty() {
                 out["diff_summary"] = json!(git.diff_summary);
             }
+            if !hunk_preview.is_empty() {
+                out["dirty_diff_preview"] = json!(hunk_preview);
+            }
+            if !dirty_symbols.is_empty() {
+                out["dirty_symbols"] = json!(dirty_symbols);
+            }
             if let Some(drift) = git.git_drift {
                 out["git_drift"] = json!(drift);
             }
@@ -1958,9 +2324,20 @@ fn tool_checkpoint(s: &Server, session: &Session, a: &Args) -> ToolResult {
             attach_dirty_eval(&mut out, &s.root, &git.uncheckpointed_dirty_files);
             Ok(out)
         }
+        "list" => {
+            let items = checkpoint::list_checkpoints(&s.root)?;
+            Ok(json!({ "total": items.len(), "checkpoints": items }))
+        }
+        "vouch" => {
+            let report = checkpoint::vouch_checkpoint(&s.root)?;
+            Ok(serde_json::to_value(report).map_err(|e| e.to_string())?)
+        }
         "complete" => {
-            let cp = checkpoint::load_checkpoint(&s.root)?
-                .ok_or_else(|| "no active checkpoint to complete".to_string())?;
+            let cp = match a.opt_str("task_id")? {
+                Some(id) => checkpoint::load_task_checkpoint(&s.root, id)?.checkpoint,
+                None => checkpoint::load_checkpoint(&s.root)?,
+            }
+            .ok_or_else(|| "no active checkpoint to complete".to_string())?;
             let summary = a
                 .opt_str("summary")?
                 .map(|v| v.trim().to_string())
@@ -1997,6 +2374,19 @@ fn tool_checkpoint(s: &Server, session: &Session, a: &Args) -> ToolResult {
                 store
                     .record_session(&record, &touched)
                     .map_err(|e| format!("failed to record completed checkpoint: {e}"))?;
+                let _ = store.record_checkpoint_completion(&CheckpointCompletionRecord {
+                    task_id: cp.task_id.clone(),
+                    goal: cp.goal.clone(),
+                    session_id: session_id.clone(),
+                    completed_at_ms: ts,
+                    agent_name: agent.clone(),
+                    handoff_count: cp.handoff_count,
+                    dead_ends_count: cp.dead_ends.len() as u32,
+                    vouch_status: serde_json::to_value(cp.vouch_status)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_string))
+                        .unwrap_or_else(|| "unverified".into()),
+                });
                 let _ = store.log_event(&HistoricalEvent {
                     session_id: session_id.clone(),
                     timestamp_ms: ts,
@@ -2006,23 +2396,25 @@ fn tool_checkpoint(s: &Server, session: &Session, a: &Args) -> ToolResult {
                         "task_id": cp.task_id,
                         "goal": cp.goal,
                         "vouch_status": cp.vouch_status,
+                        "handoff_count": cp.handoff_count,
                         "accomplished_count": cp.accomplished.len(),
                         "dead_ends_count": cp.dead_ends.len(),
                     }),
                 });
             }
-            checkpoint::clear_checkpoint(&s.root)?;
+            checkpoint::clear_task_checkpoint(&s.root, &cp.task_id)?;
             Ok(json!({
                 "completed": true,
                 "task_id": cp.task_id,
                 "session_id": session_id,
                 "agent_name": agent,
+                "handoff_count": cp.handoff_count,
                 "recorded_files": touched.len(),
                 "summary": summary,
             }))
         }
         _ => Err(format!(
-            "invalid action '{action}' (expected save, resume, or complete)"
+            "invalid action '{action}' (expected save, resume, complete, list, or vouch)"
         )),
     }
 }
@@ -2973,5 +3365,143 @@ mod tests {
         assert!(!err, "{recovered}");
         assert_eq!(recovered["has_active_checkpoint"], false);
         assert!(recovered["recovered_corrupt_checkpoint"].is_string());
+    }
+
+    #[test]
+    fn graph_tools_resources_prompts_and_checkpoint_vouch_list_work() {
+        let (dir, server) = project(&[
+            (
+                "src/a.rs",
+                "use crate::b::b_fn;\npub fn a_fn() { b_fn(); }\n",
+            ),
+            (
+                "src/b.rs",
+                "use crate::a::a_fn;\npub fn b_fn() { a_fn(); }\n",
+            ),
+            (
+                "src/api.rs",
+                "use crate::a::a_fn;\npub fn handler() { a_fn(); }\n",
+            ),
+        ]);
+        init_git(dir.path());
+        let mut session = initialized(&server, "2025-06-18");
+
+        let (impact, err) = call(
+            &server,
+            &mut session,
+            "find_impact",
+            json!({"target": "a_fn", "depth": 3}),
+        );
+        assert!(!err, "{impact}");
+        assert!(!impact["impacted_files"].as_array().unwrap().is_empty());
+
+        let (cycles, err) = call(&server, &mut session, "find_cycles", json!({}));
+        assert!(!err, "{cycles}");
+        assert_eq!(cycles["total"], 1);
+
+        let (overview, err) = call(&server, &mut session, "get_repo_overview", json!({}));
+        assert!(!err, "{overview}");
+        assert_eq!(overview["stats"]["files"], 3);
+
+        // Resources & prompts.
+        let rlist = rpc(
+            &server,
+            &mut session,
+            json!({"jsonrpc":"2.0","id":10,"method":"resources/list"}),
+        )
+        .unwrap();
+        assert_eq!(rlist["result"]["resources"].as_array().unwrap().len(), 5);
+        let rread = rpc(
+            &server,
+            &mut session,
+            json!({"jsonrpc":"2.0","id":11,"method":"resources/read","params":{"uri":"trace://overview"}}),
+        )
+        .unwrap();
+        assert!(rread["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("top_hubs"));
+
+        let plist = rpc(
+            &server,
+            &mut session,
+            json!({"jsonrpc":"2.0","id":12,"method":"prompts/list"}),
+        )
+        .unwrap();
+        assert_eq!(plist["result"]["prompts"].as_array().unwrap().len(), 3);
+        let pget = rpc(
+            &server,
+            &mut session,
+            json!({"jsonrpc":"2.0","id":13,"method":"prompts/get","params":{"name":"plan-change","arguments":{"target":"src/a.rs"}}}),
+        )
+        .unwrap();
+        assert!(pget["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("find_impact"));
+
+        // Checkpoint save, list, vouch, and dirty hunk preview.
+        let (_, err) = call(
+            &server,
+            &mut session,
+            "trace_checkpoint",
+            json!({"action": "save", "task_id": "t1", "goal": "First"}),
+        );
+        assert!(!err);
+        let (_, err) = call(
+            &server,
+            &mut session,
+            "trace_checkpoint",
+            json!({"action": "save", "task_id": "t2", "goal": "Second"}),
+        );
+        assert!(!err);
+
+        let (listed, err) = call(
+            &server,
+            &mut session,
+            "trace_checkpoint",
+            json!({"action": "list"}),
+        );
+        assert!(!err, "{listed}");
+        assert_eq!(listed["total"], 2);
+
+        std::fs::write(
+            dir.path().join("src/api.rs"),
+            "use crate::a::a_fn;\npub fn handler() { a_fn(); }\npub fn extra() {}\n",
+        )
+        .unwrap();
+        let (vouch, err) = call(
+            &server,
+            &mut session,
+            "trace_checkpoint",
+            json!({"action": "vouch"}),
+        );
+        assert!(!err, "{vouch}");
+        assert_eq!(vouch["vouch_status"], "vouched");
+
+        // Uncheckpointed edit after vouch triggers hunk & symbol preview on resume.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(
+            dir.path().join("src/api.rs"),
+            "use crate::a::a_fn;\npub fn handler() { a_fn(); }\npub fn extra() {}\npub fn wip_after_vouch() {}\n",
+        )
+        .unwrap();
+
+        let (resumed, err) = call(
+            &server,
+            &mut session,
+            "trace_checkpoint",
+            json!({"action": "resume"}),
+        );
+        assert!(!err, "{resumed}");
+        assert!(resumed["dirty_diff_preview"]
+            .as_str()
+            .unwrap()
+            .contains("src/api.rs"));
+        assert!(resumed["dirty_symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["symbol"] == "wip_after_vouch"));
     }
 }
