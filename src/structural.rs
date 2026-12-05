@@ -17,7 +17,7 @@ use crate::tree_sitter_detector::Lang;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, OnceLock};
 use tree_sitter::{Node, Parser, Tree};
 
@@ -5643,6 +5643,8 @@ struct QueryIndex {
     by_callee: OnceLock<NameMap<Vec<Loc>>>,
     /// Last segment of a call edge's caller → calls made from it.
     by_caller: OnceLock<NameMap<Vec<Loc>>>,
+    /// Resolved import target → import statements pointing at it.
+    resolved_importers: OnceLock<NameMap<Vec<Loc>>>,
 }
 
 /// A 64-bit set of the characters in a name.
@@ -5716,6 +5718,59 @@ pub enum CallMatch {
     Possible,
     /// Name matches and no qualifier was requested.
     Name,
+}
+
+/// One impacted file in [`ImpactReport`].
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ImpactedFile {
+    pub file: String,
+    pub depth: usize,
+    pub via: String,
+}
+
+/// One impacted caller in [`ImpactReport`].
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ImpactedCaller {
+    pub caller: String,
+    pub file: String,
+    pub line: usize,
+    pub depth: usize,
+}
+
+/// Transitive blast radius for a symbol or repository file.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ImpactReport {
+    pub target: String,
+    pub is_file: bool,
+    pub max_depth: usize,
+    pub definitions: Vec<Symbol>,
+    pub impacted_files: Vec<ImpactedFile>,
+    pub impacted_callers: Vec<ImpactedCaller>,
+    pub affected_routes: Vec<Route>,
+}
+
+/// Summary of one directory module in [`RepoOverview`].
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DirectorySummary {
+    pub path: String,
+    pub files: usize,
+    pub symbols: usize,
+    pub routes: usize,
+}
+
+/// A highly-imported hub file in [`RepoOverview`].
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct HubFile {
+    pub file: String,
+    pub importers: usize,
+}
+
+/// High-level structural summary of the repository.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct RepoOverview {
+    pub stats: GraphStats,
+    pub directories: Vec<DirectorySummary>,
+    pub top_hubs: Vec<HubFile>,
 }
 
 /// One importer found by [`StructuralGraph::find_importers`].
@@ -5880,6 +5935,35 @@ impl StructuralGraph {
         self.index
             .paths
             .get_or_init(|| self.files.keys().map(|rel| rel.as_str().into()).collect())
+    }
+
+    fn resolved_importers_map(&self) -> &NameMap<Vec<Loc>> {
+        self.index.resolved_importers.get_or_init(|| {
+            let resolver = Resolver::new(self);
+            let mut map: NameMap<Vec<Loc>> = NameMap::default();
+            for (ordinal, file) in self.files.values().enumerate() {
+                for (idx, imp) in file.facts.imports.iter().enumerate() {
+                    let Some(resolved) = resolver.resolve(imp) else {
+                        continue;
+                    };
+                    let loc = Loc {
+                        file: ordinal as u32,
+                        idx: idx as u32,
+                    };
+                    match map.get_mut(resolved.as_str()) {
+                        Some(locs) => locs.push(loc),
+                        None => {
+                            map.insert(resolved.into_boxed_str(), vec![loc]);
+                        }
+                    }
+                }
+            }
+            map
+        })
+    }
+
+    fn imports_at<'g>(&'g self, locs: &'g [Loc]) -> impl Iterator<Item = &'g Import> {
+        self.resolve_locs(locs, |facts, idx| facts.imports.get(idx))
     }
 
     /// Resolve recorded positions back to facts.
@@ -6106,21 +6190,37 @@ impl StructuralGraph {
         let is_file = self.files.contains_key(&target);
         let is_dir = !is_file && self.has_files_under(&target);
         let mut hits = Vec::new();
+        if is_file {
+            let map = self.resolved_importers_map();
+            if let Some(locs) = map.get(target.as_str()) {
+                for imp in self.imports_at(locs) {
+                    hits.push(ImporterHit {
+                        import: imp,
+                        resolved: Some(target.clone()),
+                    });
+                }
+            }
+            let dir_key = format!("{}/", parent_dir(&target));
+            if dir_key != "/" {
+                if let Some(locs) = map.get(dir_key.as_str()) {
+                    for imp in self.imports_at(locs) {
+                        hits.push(ImporterHit {
+                            import: imp,
+                            resolved: Some(dir_key.clone()),
+                        });
+                    }
+                }
+            }
+            return hits;
+        }
         for imp in self.imports() {
-            if is_file || is_dir {
+            if is_dir {
                 let Some(resolved) = resolver.resolve(imp) else {
                     continue;
                 };
-                let matched = if is_file {
-                    resolved == target
-                        || (resolved.ends_with('/')
-                            && parent_dir(&target) == resolved.trim_end_matches('/'))
-                } else {
-                    let dir = target.trim_end_matches('/');
-                    resolved.trim_end_matches('/') == dir
-                        || resolved.starts_with(&format!("{dir}/"))
-                };
-                if matched {
+                let dir = target.trim_end_matches('/');
+                if resolved.trim_end_matches('/') == dir || resolved.starts_with(&format!("{dir}/"))
+                {
                     hits.push(ImporterHit {
                         import: imp,
                         resolved: Some(resolved),
@@ -6134,6 +6234,322 @@ impl StructuralGraph {
             }
         }
         hits
+    }
+
+    /// Circular import chains across repository files, deterministically ordered
+    /// and deduplicated (each cycle is rotated so its smallest path comes first).
+    pub fn find_cycles(&self) -> Vec<Vec<String>> {
+        let resolver = Resolver::new(self);
+        let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (rel, file) in &self.files {
+            let mut targets = Vec::new();
+            for imp in &file.facts.imports {
+                if let Some(resolved) = resolver.resolve(imp) {
+                    if let Some((key, _)) = self.files.get_key_value(resolved.as_str()) {
+                        if !targets.contains(&key.as_str()) {
+                            targets.push(key.as_str());
+                        }
+                    }
+                }
+            }
+            targets.sort_unstable();
+            adj.insert(rel.as_str(), targets);
+        }
+
+        // Iterative Tarjan SCC so deep import graphs cannot overflow the stack.
+        let mut index_counter = 0usize;
+        let mut indices: HashMap<&str, usize> = HashMap::new();
+        let mut lowlink: HashMap<&str, usize> = HashMap::new();
+        let mut on_stack: HashSet<&str> = HashSet::new();
+        let mut scc_stack: Vec<&str> = Vec::new();
+        let mut sccs: Vec<Vec<&str>> = Vec::new();
+
+        for &start in adj.keys() {
+            if indices.contains_key(start) {
+                continue;
+            }
+            let mut frames: Vec<(&str, usize)> = vec![(start, 0)];
+            indices.insert(start, index_counter);
+            lowlink.insert(start, index_counter);
+            index_counter += 1;
+            scc_stack.push(start);
+            on_stack.insert(start);
+
+            while let Some((v, next_i)) = frames.pop() {
+                let neighbors = adj.get(v).map(Vec::as_slice).unwrap_or(&[]);
+                if next_i < neighbors.len() {
+                    let w = neighbors[next_i];
+                    frames.push((v, next_i + 1));
+                    if !indices.contains_key(w) {
+                        indices.insert(w, index_counter);
+                        lowlink.insert(w, index_counter);
+                        index_counter += 1;
+                        scc_stack.push(w);
+                        on_stack.insert(w);
+                        frames.push((w, 0));
+                    } else if on_stack.contains(w) {
+                        let w_idx = indices[w];
+                        if let Some(lv) = lowlink.get_mut(v) {
+                            *lv = (*lv).min(w_idx);
+                        }
+                    }
+                } else {
+                    if let Some(&(parent, _)) = frames.last() {
+                        let lv = lowlink[v];
+                        if let Some(lp) = lowlink.get_mut(parent) {
+                            *lp = (*lp).min(lv);
+                        }
+                    }
+                    if lowlink[v] == indices[v] {
+                        let mut comp = Vec::new();
+                        while let Some(w) = scc_stack.pop() {
+                            on_stack.remove(w);
+                            comp.push(w);
+                            if w == v {
+                                break;
+                            }
+                        }
+                        if comp.len() > 1
+                            || comp
+                                .first()
+                                .is_some_and(|n| adj.get(n).is_some_and(|ns| ns.contains(n)))
+                        {
+                            comp.sort_unstable();
+                            sccs.push(comp);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Extract one short canonical cycle per SCC (and bounded sub-cycles).
+        let mut cycles: Vec<Vec<String>> = Vec::new();
+        for comp in sccs {
+            let member: HashSet<&str> = comp.iter().copied().collect();
+            let root = comp[0];
+            // Iterative BFS from root's neighbors inside the SCC back to root.
+            let mut queue = std::collections::VecDeque::new();
+            let mut parent_map: HashMap<&str, &str> = HashMap::new();
+            for &nxt in adj.get(root).map(Vec::as_slice).unwrap_or(&[]) {
+                if !member.contains(nxt) {
+                    continue;
+                }
+                if nxt == root {
+                    cycles.push(vec![root.to_string(), root.to_string()]);
+                    break;
+                }
+                if parent_map.insert(nxt, root).is_none() {
+                    queue.push_back(nxt);
+                }
+            }
+            let mut found = None;
+            while let Some(curr) = queue.pop_front() {
+                for &nxt in adj.get(curr).map(Vec::as_slice).unwrap_or(&[]) {
+                    if !member.contains(nxt) {
+                        continue;
+                    }
+                    if nxt == root {
+                        found = Some(curr);
+                        break;
+                    }
+                    if parent_map.insert(nxt, curr).is_none() {
+                        queue.push_back(nxt);
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            if let Some(end) = found {
+                let mut path = vec![root.to_string()];
+                let mut rev = Vec::new();
+                let mut cur = end;
+                while cur != root {
+                    rev.push(cur.to_string());
+                    cur = parent_map[cur];
+                }
+                rev.reverse();
+                path.extend(rev);
+                path.push(root.to_string());
+                cycles.push(path);
+            }
+        }
+        cycles.sort();
+        cycles.dedup();
+        cycles
+    }
+
+    /// Transitive blast radius for a symbol or repository file up to `max_depth` hops.
+    pub fn find_impact(&self, target: &str, max_depth: usize) -> ImpactReport {
+        let depth_cap = max_depth.clamp(1, 6);
+        let norm = normalize_rel(target);
+        let is_file = self.files.contains_key(&norm);
+        let defs: Vec<Symbol> = if is_file {
+            self.files
+                .get(&norm)
+                .map(|f| f.facts.symbols.clone())
+                .unwrap_or_default()
+        } else {
+            self.definitions(target).into_iter().cloned().collect()
+        };
+
+        let mut file_depths: BTreeMap<String, (usize, String)> = BTreeMap::new();
+        let mut file_queue: std::collections::VecDeque<(String, usize)> =
+            std::collections::VecDeque::new();
+        if is_file {
+            file_queue.push_back((norm.clone(), 0));
+        } else {
+            for d in &defs {
+                file_queue.push_back((d.file.to_string(), 0));
+            }
+        }
+
+        // BFS over file importers.
+        let mut seen_files: HashSet<String> = HashSet::new();
+        while let Some((file, depth)) = file_queue.pop_front() {
+            if !seen_files.insert(file.clone()) || depth >= depth_cap {
+                continue;
+            }
+            for hit in self.find_importers(&file) {
+                let imp_file = hit.import.from_file.to_string();
+                let next_depth = depth + 1;
+                file_depths
+                    .entry(imp_file.clone())
+                    .or_insert_with(|| (next_depth, format!("imports {file}")));
+                if !seen_files.contains(&imp_file) && next_depth < depth_cap {
+                    file_queue.push_back((imp_file, next_depth));
+                }
+            }
+        }
+
+        // BFS over symbol callers.
+        let mut impacted_callers = Vec::new();
+        let mut seen_callers: HashSet<(String, String, usize)> = HashSet::new();
+        let mut sym_queue: std::collections::VecDeque<(String, usize)> =
+            std::collections::VecDeque::new();
+        if !is_file {
+            sym_queue.push_back((target.trim().to_string(), 0));
+        } else {
+            for d in defs.iter().filter(|d| d.kind.is_callable()).take(20) {
+                sym_queue.push_back((d.qualified_name(), 0));
+            }
+        }
+        let mut expanded_syms: HashSet<String> = HashSet::new();
+        while let Some((sym, depth)) = sym_queue.pop_front() {
+            if !expanded_syms.insert(sym.clone()) || depth >= depth_cap {
+                continue;
+            }
+            for (edge, _) in self.find_callers(&sym) {
+                let next_depth = depth + 1;
+                let caller_file = edge.from_file.to_string();
+                file_depths
+                    .entry(caller_file.clone())
+                    .or_insert_with(|| (next_depth, format!("calls {sym}")));
+                if seen_callers.insert((edge.caller.clone(), caller_file.clone(), edge.line)) {
+                    impacted_callers.push(ImpactedCaller {
+                        caller: edge.caller.clone(),
+                        file: caller_file,
+                        line: edge.line,
+                        depth: next_depth,
+                    });
+                }
+                if next_depth < depth_cap && edge.caller != "<module>" {
+                    sym_queue.push_back((edge.caller.clone(), next_depth));
+                }
+            }
+        }
+
+        let mut impacted_files: Vec<ImpactedFile> = file_depths
+            .into_iter()
+            .filter(|(f, _)| !is_file || f != &norm)
+            .map(|(file, (depth, via))| ImpactedFile { file, depth, via })
+            .collect();
+        impacted_files.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.file.cmp(&b.file)));
+        impacted_callers.sort_by(|a, b| {
+            a.depth
+                .cmp(&b.depth)
+                .then_with(|| a.file.cmp(&b.file))
+                .then_with(|| a.line.cmp(&b.line))
+        });
+
+        let impacted_set: HashSet<&str> = impacted_files
+            .iter()
+            .map(|f| f.file.as_str())
+            .chain(is_file.then_some(norm.as_str()))
+            .chain(defs.iter().map(|d| &*d.file))
+            .collect();
+        let affected_routes: Vec<Route> = self
+            .routes()
+            .filter(|r| impacted_set.contains(&*r.file))
+            .cloned()
+            .collect();
+
+        ImpactReport {
+            target: if is_file { norm } else { target.to_string() },
+            is_file,
+            max_depth: depth_cap,
+            definitions: defs,
+            impacted_files,
+            impacted_callers,
+            affected_routes,
+        }
+    }
+
+    /// Directory-level summary and most-imported hub files across the repository.
+    pub fn repo_overview(&self, max_dirs: usize) -> RepoOverview {
+        let stats = self.stats();
+        let mut dir_counts: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
+        for (rel, file) in &self.files {
+            let dir = match rel.split_once('/') {
+                Some((top, rest)) => match rest.split_once('/') {
+                    Some((sub, _)) => format!("{top}/{sub}"),
+                    None => top.to_string(),
+                },
+                None => ".".to_string(),
+            };
+            let entry = dir_counts.entry(dir).or_default();
+            entry.0 += 1;
+            entry.1 += file.facts.symbols.len();
+            entry.2 += file.facts.routes.len();
+        }
+        let mut directories: Vec<DirectorySummary> = dir_counts
+            .into_iter()
+            .map(|(path, (files, symbols, routes))| DirectorySummary {
+                path,
+                files,
+                symbols,
+                routes,
+            })
+            .collect();
+        directories.sort_by(|a, b| {
+            b.files
+                .cmp(&a.files)
+                .then_with(|| b.symbols.cmp(&a.symbols))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        directories.truncate(max_dirs.max(1));
+
+        let mut importer_counts: Vec<HubFile> = self
+            .resolved_importers_map()
+            .iter()
+            .filter(|(k, _)| self.files.contains_key(&***k))
+            .map(|(file, locs)| HubFile {
+                file: file.to_string(),
+                importers: locs.len(),
+            })
+            .collect();
+        importer_counts.sort_by(|a, b| {
+            b.importers
+                .cmp(&a.importers)
+                .then_with(|| a.file.cmp(&b.file))
+        });
+        importer_counts.truncate(10);
+
+        RepoOverview {
+            stats,
+            directories,
+            top_hubs: importer_counts,
+        }
     }
 }
 
@@ -9413,5 +9829,54 @@ pub fn open() {}
         let code = format!("const x = {}1{};", "[".repeat(5000), "]".repeat(5000));
         let facts = extract_file("deep.js", &code);
         assert!(facts.symbols.is_empty() || facts.symbols.len() < 5);
+    }
+
+    #[test]
+    fn find_cycles_impact_and_repo_overview_work() {
+        let mut graph = StructuralGraph::new();
+        graph.merge_file(
+            "src/a.rs",
+            extract_file(
+                "src/a.rs",
+                "use crate::b::b_fn;\npub fn a_fn() { b_fn(); }\n",
+            ),
+        );
+        graph.merge_file(
+            "src/b.rs",
+            extract_file(
+                "src/b.rs",
+                "use crate::a::a_fn;\npub fn b_fn() { a_fn(); }\n",
+            ),
+        );
+        graph.merge_file(
+            "src/api.rs",
+            extract_file(
+                "src/api.rs",
+                "use crate::a::a_fn;\npub fn handler() { a_fn(); }\n",
+            ),
+        );
+
+        let cycles = graph.find_cycles();
+        assert_eq!(cycles.len(), 1, "{cycles:?}");
+        assert_eq!(cycles[0], vec!["src/a.rs", "src/b.rs", "src/a.rs"]);
+
+        let impact = graph.find_impact("a_fn", 3);
+        assert!(
+            impact
+                .impacted_callers
+                .iter()
+                .any(|c| c.caller == "handler" && c.file == "src/api.rs"),
+            "{impact:?}"
+        );
+        assert!(
+            impact.impacted_files.iter().any(|f| f.file == "src/api.rs"),
+            "{impact:?}"
+        );
+
+        let overview = graph.repo_overview(10);
+        assert_eq!(overview.stats.files, 3);
+        assert!(!overview.directories.is_empty());
+        assert_eq!(overview.top_hubs[0].file, "src/a.rs");
+        assert_eq!(overview.top_hubs[0].importers, 2);
     }
 }
