@@ -22,7 +22,7 @@ use std::time::Duration;
 const INDEX_CHUNK: usize = 1024;
 
 /// Schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i32 = 2;
+pub const SCHEMA_VERSION: i32 = 3;
 
 /// Version 1: the original schema (kept verbatim so old databases upgrade).
 const SCHEMA_V1: &str = r#"
@@ -82,6 +82,23 @@ CREATE INDEX IF NOT EXISTS idx_sessions_timestamp ON sessions(timestamp);
 CREATE INDEX IF NOT EXISTS idx_touched_files_path ON touched_files(file_path);
 "#;
 
+/// Version 3: cross-agent checkpoint completion and handoff metrics.
+const SCHEMA_V3: &str = r#"
+CREATE TABLE IF NOT EXISTS checkpoint_history (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id         TEXT NOT NULL,
+    goal            TEXT NOT NULL,
+    session_id      TEXT NOT NULL,
+    completed_at    INTEGER NOT NULL,
+    agent_name      TEXT NOT NULL,
+    handoff_count   INTEGER NOT NULL,
+    dead_ends_count INTEGER NOT NULL,
+    vouch_status    TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_checkpoint_history_completed ON checkpoint_history(completed_at);
+"#;
+
 /// Does this error mean the file on disk is not a usable database?
 fn is_corrupt(err: &rusqlite::Error) -> bool {
     matches!(
@@ -137,6 +154,26 @@ pub struct SessionWithFiles {
     #[serde(flatten)]
     pub session: SessionRecord,
     pub touched_files: Vec<TouchedFileRecord>,
+}
+
+/// Completion and cross-agent handoff metrics recorded from `trace_checkpoint`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CheckpointCompletionRecord {
+    pub task_id: String,
+    pub goal: String,
+    pub session_id: String,
+    pub completed_at_ms: i64,
+    pub agent_name: String,
+    pub handoff_count: u32,
+    pub dead_ends_count: u32,
+    pub vouch_status: String,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct CheckpointStats {
+    pub completed_tasks: usize,
+    pub total_handoffs: usize,
+    pub total_dead_ends: usize,
 }
 
 impl TraceStore {
@@ -211,6 +248,9 @@ impl TraceStore {
         }
         if version < 2 {
             tx.execute_batch(SCHEMA_V2)?;
+        }
+        if version < 3 {
+            tx.execute_batch(SCHEMA_V3)?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()
@@ -637,6 +677,42 @@ impl TraceStore {
         tx.commit()?;
         Ok(count)
     }
+
+    /// Record a completed cross-agent checkpoint milestone and handoff metrics.
+    pub fn record_checkpoint_completion(&self, rec: &CheckpointCompletionRecord) -> SqlResult<()> {
+        self.conn.execute(
+            "INSERT INTO checkpoint_history
+             (task_id, goal, session_id, completed_at, agent_name, handoff_count, dead_ends_count, vouch_status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                &rec.task_id,
+                &rec.goal,
+                &rec.session_id,
+                rec.completed_at_ms,
+                &rec.agent_name,
+                i64::from(rec.handoff_count),
+                i64::from(rec.dead_ends_count),
+                &rec.vouch_status,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Aggregate cross-agent checkpoint completion and handoff statistics.
+    pub fn checkpoint_stats(&self) -> SqlResult<CheckpointStats> {
+        self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(handoff_count), 0), COALESCE(SUM(dead_ends_count), 0)
+             FROM checkpoint_history",
+            [],
+            |row| {
+                Ok(CheckpointStats {
+                    completed_tasks: row.get::<_, i64>(0)? as usize,
+                    total_handoffs: row.get::<_, i64>(1)? as usize,
+                    total_dead_ends: row.get::<_, i64>(2)? as usize,
+                })
+            },
+        )
+    }
 }
 
 #[cfg(test)]
@@ -680,6 +756,7 @@ mod tests {
             "events",
             "decisions",
             "file_index",
+            "checkpoint_history",
         ] {
             assert!(tables.contains(&table.to_string()), "missing {table}");
         }
@@ -988,5 +1065,26 @@ mod tests {
         assert_eq!(history[0].session_id, "fresh");
         assert!(store.get_touched_files("old").unwrap().is_empty());
         assert_eq!(store.get_touched_files("fresh").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn records_and_summarizes_checkpoint_metrics() {
+        let store = TraceStore::open_in_memory().unwrap();
+        store
+            .record_checkpoint_completion(&CheckpointCompletionRecord {
+                task_id: "t1".into(),
+                goal: "Auth".into(),
+                session_id: "s1".into(),
+                completed_at_ms: now_ms(),
+                agent_name: "opencode".into(),
+                handoff_count: 2,
+                dead_ends_count: 1,
+                vouch_status: "vouched".into(),
+            })
+            .unwrap();
+        let stats = store.checkpoint_stats().unwrap();
+        assert_eq!(stats.completed_tasks, 1);
+        assert_eq!(stats.total_handoffs, 2);
+        assert_eq!(stats.total_dead_ends, 1);
     }
 }
