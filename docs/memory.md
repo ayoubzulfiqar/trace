@@ -93,8 +93,8 @@ Agents record sessions reliably when you ask for it once, in the project's agent
 
 ```markdown
 - At the start of every session before editing files, call `trace_checkpoint` (`action: "resume"`) and `get_recent_history` to recover any active checkpoint, uncommitted edits, and prior session context.
-- Call `trace_checkpoint` (`action: "save"`) incrementally after every file edit or test run rather than waiting until the end of a task.
-- Once the goal is finished and verified, call `trace_checkpoint` (`action: "complete"`) to archive the milestone into permanent history and clear `.trace/checkpoint.json` (or `record_session` for standalone work).
+- Call `trace_checkpoint` (`action: "save"`) incrementally after every file edit or test run rather than waiting until the end of a task (and `action: "vouch"` to verify rules/syntax, or `action: "list"` to see parallel parked tasks).
+- Once the goal is finished and verified, call `trace_checkpoint` (`action: "complete"`) to archive the milestone and handoff metrics into permanent history and clear `.trace/checkpoint.json` (or `record_session` for standalone work).
 ```
 
 Then keep doing what you were doing. You will notice it working when a new session opens with "last time this was left half-done" instead of "what would you like me to do?".
