@@ -689,6 +689,49 @@ pub fn rules_for_path(
     Ok((rules, loaded.source))
 }
 
+/// Architectural rules matching one repository-relative file path.
+#[derive(Debug, Clone)]
+pub struct PathRules {
+    pub file: String,
+    pub rules: Vec<ArchitecturalRule>,
+}
+
+/// Rules applying to each path in `paths`, loading and compiling the rules
+/// config only once.
+pub fn rules_for_paths(
+    root: &Path,
+    paths: &[String],
+) -> Result<(Vec<PathRules>, Option<PathBuf>), String> {
+    let loaded = RulesConfig::load(root)?;
+    if loaded.config.rules.is_empty() || paths.is_empty() {
+        return Ok((Vec::new(), loaded.source));
+    }
+    let compiled: Vec<(&ArchitecturalRule, CompiledRule<'_>)> = loaded
+        .config
+        .rules
+        .iter()
+        .filter_map(|r| CompiledRule::compile(r).ok().map(|c| (r, c)))
+        .collect();
+    let mut grouped = Vec::new();
+    for p in paths {
+        let Ok(resolved) = resolve_in_root(root, p) else {
+            continue;
+        };
+        let matching: Vec<ArchitecturalRule> = compiled
+            .iter()
+            .filter(|(_, c)| c.applies_to(&resolved.rel))
+            .map(|(r, _)| (*r).clone())
+            .collect();
+        if !matching.is_empty() {
+            grouped.push(PathRules {
+                file: resolved.rel,
+                rules: matching,
+            });
+        }
+    }
+    Ok((grouped, loaded.source))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1096,5 +1139,24 @@ mod tests {
         assert_eq!(rules[0].id, "a");
         assert!(source.is_some());
         assert_eq!(rules_for_path(dir.path(), None).unwrap().0.len(), 2);
+    }
+
+    #[test]
+    fn rules_for_paths_groups_matches_in_single_load() {
+        let dir = with_rules(
+            r#"{"rules": [{"id": "api", "target_path": "src/api/**"}, {"id": "web", "target_path": "web/**"}]}"#,
+        );
+        let paths = vec![
+            "src/api/users.ts".to_string(),
+            "web/app.ts".to_string(),
+            "README.md".to_string(),
+        ];
+        let (grouped, source) = rules_for_paths(dir.path(), &paths).unwrap();
+        assert!(source.is_some());
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped[0].file, "src/api/users.ts");
+        assert_eq!(grouped[0].rules[0].id, "api");
+        assert_eq!(grouped[1].file, "web/app.ts");
+        assert_eq!(grouped[1].rules[0].id, "web");
     }
 }
