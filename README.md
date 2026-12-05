@@ -1,187 +1,265 @@
-# trace
+<p align="center">
+  <img src="public/trace-logo.svg" alt="trace — Architectural Memory Engine" width="520" />
+</p>
 
-**Your codebase, as facts an AI agent can look up.**
+<p align="center">
+  <strong>Local code intelligence, architectural guardrails, and cross-agent memory over MCP.</strong>
+</p>
 
-An AI agent working in your repository has to guess. It reads file after file to
-find out what exists, it does not know your conventions, and it forgets
-everything between sessions. trace fixes all three: it keeps an always-current
-map of your code, the rules it must follow, and a record of what happened last
-time — and serves them to any agent over the [Model Context
-Protocol](https://modelcontextprotocol.io).
+<p align="center">
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#what-trace-provides">Capabilities</a> ·
+  <a href="#mcp-tools-resources-and-prompts">MCP Reference</a> ·
+  <a href="#cli-commands">CLI</a> ·
+  <a href="#install">Install</a> ·
+  <a href="docs/README.md">Docs</a>
+</p>
 
-It runs entirely on your machine. No API keys, no network, no model inside.
+---
 
-**Documentation:** [Start here](docs/USAGE.md) · [All docs](docs/README.md) · [Tools](docs/tools.md) · [Commands](docs/cli.md) · [Rules](docs/rules.md) · [Changelog](CHANGELOG.md) · `man trace`
+<img src="public/trace-mascot.png" alt="Trace Architect Owl Mascot" width="132" align="right" />
 
-## Quick start
+AI coding agents spend too much time grepping across files, miss indirect callers, violate module boundaries, and lose track of completed work when sessions hit context limits or switch tools.
 
-```bash
+**trace** runs locally on your repository and indexes your codebase into SQLite using Tree-sitter. Over the Model Context Protocol (MCP) or the CLI, agents query symbols, call graphs, blast radius, and dependency cycles in microseconds, check plans against your architectural rules before writing code, read recorded decisions, and resume interrupted multi-agent tasks with git-verified checkpoints.
+
+No cloud service, no API keys, and your source code stays on disk.
+
+<br clear="right" />
+
+## Quick Start
+
+Install the binary and wire up your agents in one step:
+
+```sh
 curl -fsSL https://raw.githubusercontent.com/ayoubzulfiqar/trace/main/install.sh | sh
-cd ~/code/my-app && trace status
 ```
 
-The installer sets up your agents for you. Restart the agent and it has 20 new
-tools. That's it — there is nothing to configure and no index to build by hand.
+Or build from source with Rust 1.90+:
 
-## What it gives an agent
-
-**1. Answers instead of guesses.** The agent asks a question and gets a fact:
-
-| It wants to know | It asks | It gets |
-|---|---|---|
-| What's in this file? | `get_symbol_outline` | Every definition, with line numbers and signatures |
-| Where is `createUser`? | `find_symbol` | File and line, ranked, even from a half-remembered name |
-| What breaks if I change this? | `find_callers` | Every call site, with how sure it is |
-| Who uses this file? | `find_importers` | Every importer |
-| What endpoints exist? | `list_routes` | Method, path, handler, location |
-
-A 2,000-line file costs a few hundred tokens this way instead of tens of
-thousands.
-
-**2. Guardrails it can't talk its way around.** You write the rule once:
-
-```json
-{ "rules": [{
-  "id": "controllers-use-services",
-  "target_path": "src/controllers/**",
-  "forbidden_imports": ["src/db"],
-  "message": "Controllers must go through the service layer.",
-  "severity": "deny"
-}]}
+```sh
+cargo install --locked --git https://github.com/ayoubzulfiqar/trace
 ```
 
-The agent calls `eval_plan` before it writes, and is told no — with the reason,
-so it finds a legal way instead. The same check runs in CI as `trace check`.
-See [Architectural rules](docs/rules.md).
+Initialize `.trace/` in any project, scaffold rule templates, and register your installed MCP clients:
 
-**3. A memory.** `record_decision` writes an ADR into your repository so "why is
-it like this?" has an answer next month. `trace_checkpoint` keeps volatile
-in-flight progress in `.trace/checkpoint.json` (and reconciles uncommitted git
-changes on `resume`) so another agent can take over seamlessly after a rate
-limit or lockout. `record_session` logs what was done and what is unfinished,
-so the next session starts informed instead of starting over. See
-[Decisions](docs/decisions.md) and [Session memory](docs/memory.md).
+```sh
+cd /path/to/your/repo
+trace init
+trace setup
+```
 
-## Speed
+Optional: install companion rules and `AGENTS.md` instructions so agents automatically consult `trace` before and after edits:
 
-Asking "who calls this?" used to mean walking every call edge in the repository
-— so the answer got slower as parts of the codebase that had nothing to do with
-it grew. 2.7.0 looks names up instead. Measured on a synthetic graph of 5,000
-files, 200,000 symbols and 1,000,000 call edges
-(`cargo test --release --test perf -- --ignored`):
+```sh
+trace setup --project-rules --root .
+```
 
-| Question the agent asks | 2.6.9 | 2.7.0 | Faster by |
-|---|---|---|---|
-| What does this call? (`find_callees`) | 135 ms | 3.7 µs | 36,000× |
-| Who calls this? (`find_callers`) | 9.7 ms | 73 µs | 130× |
-| …when nothing matches | 6.5 ms | 52 ns | 125,000× |
-| Where is this defined? (`definitions`) | 4.5 ms | 1.6 µs | 2,800× |
-| Find `Type::method` | 47.8 ms | 2.2 ms | 21× |
-| Find by fuzzy name | 34.7 ms | 5.4 ms | 6× |
-| Find by part of a name | 27.5 ms | 4.4 ms | 6× |
-| Find by exact name | 28.8 ms | 7.0 ms | 4× |
+Restart your agent or IDE and ask a structural question (for example: *"Find every caller of `verify_token` and check what breaks if its signature changes"*).
 
-Ranked name search still looks at every symbol, because it reports an exact
-match count — so the work per symbol got cheap instead: no allocation per
-candidate, and a 64-bit character-set filter that rejects most of them without
-reading them.
+---
 
-Indexing keeps up on its own. On a 23,000-file, 800 MB repository (1.3M symbols,
-1.8M call edges) with 12 cores:
+## What trace Provides
 
-| | Time | Why |
-|---|---|---|
-| First index | ~17 s | Every file parsed once, in parallel |
-| Restart | ~1 s | Read back from SQLite; only what changed while it was down is re-parsed |
-| Keeping current | ~60 ms | Unchanged files are never opened; a touched file is hashed, not re-parsed |
+### 1. Structural Code Intelligence
 
-You never trigger this. trace refreshes itself before answering, so the index is
-never stale and there are no manual rescans.
+Instead of scanning text with regexes, agents query pre-indexed AST definitions, imports, routes, and call edges across **18 languages**:
 
-## Languages
+- **Fast navigation:** Jump straight to file/line ranges via `get_symbol_outline`, `find_symbol`, `find_callers`, `find_callees`, `get_imports`, `find_importers`, and `list_routes`.
+- **Change impact & cycle analysis:** Compute transitive reverse callers across the call graph with `find_impact`, detect circular module dependencies with `find_cycles`, and inspect repository language/directory topology with `get_repo_overview`.
 
-Eighteen, every one with symbols, imports and call edges:
+### 2. Architectural Guardrails & Rules
 
-**Rust · Python · TypeScript · TSX · JavaScript · Go · Java · C · C++ · C# ·
-Ruby · PHP · Kotlin · Swift · Scala · Dart · Elixir · Lua**
+Define boundaries once in `.architectural-rules.json` (or `.architectural-rules.yaml` / `trace.toml`) and enforce them inside agent workflows and CI:
 
-HTTP routes are read from the frameworks that dominate each one — Axum, Express,
-NestJS, Next.js, FastAPI, Flask, Django, Gin, Spring, ASP.NET, Rails, Laravel,
-Symfony, Phoenix, Vapor and more. Full table: [How it works](docs/concepts.md#5-supported-languages).
+- **Pre-edit plan verification:** Agents call `eval_plan` against candidate files and planned changes before touching code.
+- **Rich rule types:** Enforce `forbidden_imports`, `required_imports`, `forbidden_symbols`, `frozen` paths, `allowed_importers` (module encapsulation), `max_lines` / `max_symbols` complexity limits, `forbid_cycles`, and regex-based `forbidden_patterns`.
+- **Rule discovery & enforcement:** `trace init` automatically generates starter rules into `.architectural-rules.json` from detected repository boundaries, and `trace check` (with `--strict`, `--cycles`, `--vouch`) enforces them locally, in git hooks, or in CI.
 
-## The 20 tools
+### 3. Decisions, Session Memory & Cross-Agent Checkpoints
 
-| Group | Tools |
-|---|---|
-| Find code | `get_symbol_outline` `find_symbol` `find_callers` `find_callees` `get_imports` `find_importers` `list_routes` `find_impact` `find_cycles` `get_repo_overview` |
-| Check rules | `eval_plan` `list_rules` |
-| Decisions | `search_decisions` `record_decision` |
-| Memory | `trace_checkpoint` `record_session` `get_recent_history` `get_file_history` |
-| Index | `scan_incremental` `scan_repo` |
+- **Architectural Decision Records (ADRs):** Record and query rationale (`record_decision`, `search_decisions`) stored as version-controlled Markdown files under `docs/decisions/` (or `docs/adr/`) so future sessions know *why* a design exists.
+- **Cross-agent volatile checkpoints (`trace_checkpoint`):** Agents save scoped execution plans, completed/remaining items, modified file lists, and open questions to `.trace/checkpoint.json` and `.trace/checkpoints/<scope>.json`.
+- **Git lockout & stale-state reconciliation:** If commits or manual edits occur between agent turns, `trace` flags modified checkpoints as locked out, generates unified git hunk/symbol diffs, and lets a human or agent clear the lock with `vouch` (`trace checkpoint vouch` or `trace_checkpoint(action="vouch")`).
+- **Persistent session history:** Record what changed and why (`record_session`), browse recent repository activity (`get_recent_history`, `get_file_history`), and prune old entries with `trace history prune`.
 
-Arguments, real responses and when to use each: [Tool reference](docs/tools.md).
+---
+
+## Benchmarks
+
+Query performance measured on a synthetic **5,000-file / 200,000-symbol / 1,000,000-call-edge** corpus (`trace v2.6.9` vs `v2.7.0+` in-memory index engine):
+
+| Query | v2.6.9 | v2.7.0+ | Speedup |
+| :--- | :--- | :--- | :--- |
+| `find_callees` | 135 ms | 3.7 µs | **36,000×** |
+| `find_callers` | 9.7 ms | 73 µs | **130×** |
+| Symbol miss (lookup non-existent name) | 6.5 ms | 52 ns | **125,000×** |
+| Exact `definitions` lookup | 4.5 ms | 1.6 µs | **2,800×** |
+| Qualified `Type::method` lookup | 47.8 ms | 2.2 ms | **21×** |
+| Fuzzy symbol search | 34.7 ms | 5.4 ms | **6×** |
+| Substring symbol search | 27.5 ms | 4.4 ms | **6×** |
+| Exact symbol search | 28.8 ms | 7.0 ms | **4×** |
+
+Indexing throughput on a **23,000-file / 800 MB** repository (12 CPU cores):
+
+| Phase | Time |
+| :--- | :--- |
+| Cold initial index | ~17 s |
+| Warm startup reload | ~1 s |
+| Incremental refresh (`scan_incremental`) | ~60 ms |
+
+---
+
+## Supported Languages (18)
+
+`trace` extracts symbols, calls, imports, and HTTP/framework routes using Tree-sitter parsers for:
+
+| Compiled | Systems & JVM | Scripting & Web |
+| :--- | :--- | :--- |
+| **Rust**, **Go**, **Swift** | **C**, **C++**, **C#** | **TypeScript**, **TSX**, **JavaScript** |
+| **Dart**, **Elixir** | **Java**, **Kotlin**, **Scala** | **Python**, **Ruby**, **PHP**, **Lua** |
+
+See [Concepts — Supported Languages](docs/concepts.md#5-supported-languages) for parser and extraction details.
+
+---
+
+## MCP Tools, Resources, and Prompts
+
+`trace serve` exposes **20 MCP tools**, **5 live MCP resources**, and **3 prompt templates** across MCP protocol versions `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05`.
+
+### Tools (20)
+
+| Category | Tool | Purpose |
+| :--- | :--- | :--- |
+| **Find Code (10)** | `get_symbol_outline` | List all classes, functions, structs, and methods in a file |
+| | `find_symbol` | Search symbols by exact, qualified, substring, or fuzzy match |
+| | `find_callers` | Find every call site referencing a symbol |
+| | `find_callees` | List symbols called by a given function or method |
+| | `get_imports` | Inspect outgoing imports from a file |
+| | `find_importers` | Find all files importing a module or path |
+| | `list_routes` | Discover HTTP/API routes extracted from source files |
+| | `find_impact` | Compute transitive callers and affected files before modifying a symbol |
+| | `find_cycles` | Detect circular dependency chains across modules/files |
+| | `get_repo_overview` | Summarize file counts, languages, symbols, routes, and key directories |
+| **Guardrails (2)** | `eval_plan` | Validate candidate files and actions against your architectural rules |
+| | `list_rules` | Inspect active rules, frozen paths, and cycle constraints |
+| **Decisions (2)** | `search_decisions` | Full-text search across recorded ADRs in `docs/decisions/` / `docs/adr/` |
+| | `record_decision` | Write a new dated Architecture Decision Record |
+| **Checkpoints & Memory (4)** | `trace_checkpoint` | Save, resume, list, complete, or vouch cross-agent execution state |
+| | `record_session` | Store persistent session summaries, touched files, and notes |
+| | `get_recent_history` | Read recent recorded sessions across the project |
+| | `get_file_history` | Retrieve prior session context tied to a specific file |
+| **Index (2)** | `scan_incremental` | Re-parse only files changed since the last scan |
+| | `scan_repo` | Perform a full parallel re-index of the repository |
+
+### MCP Resources (5) & Prompts (3)
+
+| Type | Identifier | Description |
+| :--- | :--- | :--- |
+| **Resource** | `trace://checkpoint` | Current active checkpoint state, progress, and lockout warnings |
+| **Resource** | `trace://rules` | Parsed active rules configuration |
+| **Resource** | `trace://routes` | Indexed route map across the codebase |
+| **Resource** | `trace://overview` | High-level codebase architecture summary |
+| **Resource** | `trace://decisions` | Index of recorded architectural decisions |
+| **Prompt** | `resume-handoff` | Guided workflow to pick up an interrupted task from `trace_checkpoint` |
+| **Prompt** | `plan-change` | Guided workflow combining impact analysis, ADRs, and `eval_plan` |
+| **Prompt** | `architecture-audit` | Guided audit of cycles, oversized files, and boundary rules |
+
+For full parameter schemas and response examples, see [docs/tools.md](docs/tools.md).
+
+---
+
+## CLI Commands
+
+| Command | Description |
+| :--- | :--- |
+| `trace init` | Initialize `.trace/` directory, starter rule files, and gitignore defaults |
+| `trace status` | Display index health, counts, active checkpoint status, and background daemon state |
+| `trace scan` | Index or re-scan the repository (`--full` to rebuild from scratch) |
+| `trace check` | Evaluate rules (`--strict` on warnings, `--cycles` for dependency cycles, `--vouch` to verify/clear) |
+| `trace doctor` | Run diagnostics on `.trace/`, SQLite integrity, rule syntax, and agent registrations |
+| `trace checkpoint` | Manage handoffs from the terminal: `status`, `list`, `vouch`, or `clear` |
+| `trace history prune` | Prune old checkpoint history and stale session records |
+| `trace setup` | Auto-configure MCP entries (`--root`, `--project-rules`, `--dry-run`, `--remove`) |
+| `trace list-agents` | Show detected AI clients and current MCP configuration status |
+| `trace service` | Manage the per-project background watcher service (`install`, `uninstall`, `status`) |
+| `trace serve` | Run the stdio MCP server for an AI client |
+| `trace daemon` | Start the standalone background file-watching indexer daemon |
+| `trace completions` | Generate shell completions (`bash`, `zsh`, `fish`, `powershell`, `elvish`) |
+| `trace man` | Print the generated manual page |
+
+Full flag reference and exit codes: [docs/cli.md](docs/cli.md).
+
+---
 
 ## Install
 
-**The one-liner above** works on Linux, macOS and Windows through Git Bash. It
-picks the right build, checks its SHA-256, installs it, and registers trace with
-the agents it finds. Re-run it to upgrade. Options such as `TRACE_VERSION`,
-`TRACE_INSTALL_DIR` and `TRACE_NO_SETUP`:
-[Configuration](docs/configuration.md#5-installer-options).
+### Installer Script (Linux & macOS)
 
-**Linux packages** — these also install the man page and shell completions:
-
-| Distribution | Install |
-|---|---|
-| Debian / Ubuntu | `sudo apt install ./trace_2.9.0-1_amd64.deb` |
-| Fedora | `sudo dnf install ./trace-2.9.0-1.x86_64.rpm` |
-| Arch | `sudo pacman -U trace-2.9.0-1-x86_64.pkg.tar.zst` |
-
-Download them from the [releases page](https://github.com/ayoubzulfiqar/trace/releases), or let the installer do it with `TRACE_PACKAGE=1`. Both amd64 and arm64 are built for Debian and Fedora.
-
-**From source** (Rust 1.90+ and a C compiler):
-
-```bash
-git clone https://github.com/ayoubzulfiqar/trace.git && cd trace
-cargo install --path . --locked
+```sh
+curl -fsSL https://raw.githubusercontent.com/ayoubzulfiqar/trace/main/install.sh | sh
 ```
 
-## Connecting agents
+See [docs/configuration.md](docs/configuration.md#5-installer-options) for `TRACE_VERSION`, `TRACE_INSTALL_DIR`, `TRACE_PACKAGE`, and `TRACE_NO_SETUP`.
 
-```bash
-trace setup        # find installed agents and register trace with each
-trace list-agents  # show what was detected, change nothing
+### Linux Packages (v2.9.0)
+
+```sh
+# Debian / Ubuntu
+sudo apt install ./trace_2.9.0-1_amd64.deb
+
+# Fedora / RHEL / openSUSE
+sudo dnf install ./trace-2.9.0-1.x86_64.rpm
+
+# Arch Linux
+sudo pacman -U trace-2.9.0-1-x86_64.pkg.tar.zst
 ```
 
-Claude Code, Claude Desktop, Cursor, Windsurf, Gemini CLI, VS Code, OpenCode,
-Codex CLI and Hermes are detected automatically. Your config is backed up first,
-comments and key order survive, and your own customisations are kept.
+### Cargo / From Source
 
-Desktop agents that start without a working directory need the project named:
-`trace setup --root ~/code/my-app`. Per-agent details and manual setup:
-[Connecting agents](docs/agents.md).
+```sh
+cargo install --locked --git https://github.com/ayoubzulfiqar/trace
+```
 
-## Commands
+---
 
-| Command | What it does |
-|---|---|
-| `trace status` | What trace sees in this project |
-| `trace scan` | Index now and print the numbers (agents do this for you) |
-| `trace check` | Enforce your rules — for CI and git hooks |
-| `trace setup` | Register with your agents |
-| `trace serve` | Speak MCP over stdio (agents run this, not you) |
+## Supported Agents (9)
 
-Every command and flag, with exit codes: [CLI reference](docs/cli.md).
+`trace setup` automatically configures MCP server registration for:
+
+- **Claude Code** & **Claude Desktop**
+- **Cursor** & **Windsurf**
+- **Gemini CLI** & **VS Code**
+- **OpenCode**, **Codex CLI**, & **Hermes Agent**
+
+Use `trace setup --project-rules` to write agent rule snippets and `AGENTS.md` guidance directly into a repository. Details in [docs/agents.md](docs/agents.md).
+
+---
+
+## Documentation
+
+| Guide | Topics Covered |
+| :--- | :--- |
+| [docs/USAGE.md](docs/USAGE.md) | Day-to-day workflows for developers and agents |
+| [docs/tools.md](docs/tools.md) | All 20 MCP tools, 5 resources, and 3 prompts |
+| [docs/cli.md](docs/cli.md) | CLI commands, flags, exit codes, and daemon setup |
+| [docs/rules.md](docs/rules.md) | Authoring `.architectural-rules.json` / `trace.toml` guardrails & CI gates |
+| [docs/decisions.md](docs/decisions.md) | Architecture Decision Records (ADRs) workflow |
+| [docs/memory.md](docs/memory.md) | Cross-agent volatile checkpoints vs persistent session memory |
+| [docs/agents.md](docs/agents.md) | Client configuration & project-rules integration |
+| [docs/concepts.md](docs/concepts.md) | Root discovery, storage layout (`.trace/`), and language support |
+| [docs/configuration.md](docs/configuration.md) | Environment variables and installer overrides |
+
+---
 
 ## Development
 
-```bash
-cargo test
-cargo clippy --all-targets -- -D warnings
-cargo fmt --check
+Prerequisites: Rust **1.90+** (edition 2021). Run formatting, strict lints, and the full test suite before committing:
+
+```sh
+cargo fmt --all --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
 ```
 
-Releases and the Debian/Fedora/Arch packages are built by CI on every `v*` tag.
-How the code is laid out and how to add a language, tool or rule type:
-[CONTRIBUTING.md](CONTRIBUTING.md). Security notes: [SECURITY.md](SECURITY.md).
-Licensed under [MIT](LICENSE).
+See [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [LICENSE](LICENSE) for release history, contribution guidelines, security reporting, and licensing.
