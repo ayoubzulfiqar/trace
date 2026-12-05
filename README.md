@@ -20,7 +20,7 @@ curl -fsSL https://raw.githubusercontent.com/ayoubzulfiqar/trace/main/install.sh
 cd ~/code/my-app && trace status
 ```
 
-The installer sets up your agents for you. Restart the agent and it has 17 new
+The installer sets up your agents for you. Restart the agent and it has 20 new
 tools. That's it — there is nothing to configure and no index to build by hand.
 
 ## What it gives an agent
@@ -109,11 +109,11 @@ HTTP routes are read from the frameworks that dominate each one — Axum, Expres
 NestJS, Next.js, FastAPI, Flask, Django, Gin, Spring, ASP.NET, Rails, Laravel,
 Symfony, Phoenix, Vapor and more. Full table: [How it works](docs/concepts.md#5-supported-languages).
 
-## The 17 tools
+## The 20 tools
 
 | Group | Tools |
 |---|---|
-| Find code | `get_symbol_outline` `find_symbol` `find_callers` `find_callees` `get_imports` `find_importers` `list_routes` |
+| Find code | `get_symbol_outline` `find_symbol` `find_callers` `find_callees` `get_imports` `find_importers` `list_routes` `find_impact` `find_cycles` `get_repo_overview` |
 | Check rules | `eval_plan` `list_rules` |
 | Decisions | `search_decisions` `record_decision` |
 | Memory | `trace_checkpoint` `record_session` `get_recent_history` `get_file_history` |
@@ -133,9 +133,9 @@ the agents it finds. Re-run it to upgrade. Options such as `TRACE_VERSION`,
 
 | Distribution | Install |
 |---|---|
-| Debian / Ubuntu | `sudo apt install ./trace_2.8.0-1_amd64.deb` |
-| Fedora | `sudo dnf install ./trace-2.8.0-1.x86_64.rpm` |
-| Arch | `sudo pacman -U trace-2.8.0-1-x86_64.pkg.tar.zst` |
+| Debian / Ubuntu | `sudo apt install ./trace_2.9.0-1_amd64.deb` |
+| Fedora | `sudo dnf install ./trace-2.9.0-1.x86_64.rpm` |
+| Arch | `sudo pacman -U trace-2.9.0-1-x86_64.pkg.tar.zst` |
 
 Download them from the [releases page](https://github.com/ayoubzulfiqar/trace/releases), or let the installer do it with `TRACE_PACKAGE=1`. Both amd64 and arm64 are built for Debian and Fedora.
 
