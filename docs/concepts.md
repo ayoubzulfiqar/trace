@@ -170,6 +170,8 @@ Optional: `trace service install` keeps a project's daemon running across reboot
 |---|---|---|
 | `trace.db` | The index cache, sessions, touched files, events | Yes — costs a re-index and loses history |
 | `checkpoint.json` | Volatile active task checkpoint for cross-agent resume | Yes — drops any in-flight task state |
+| `checkpoints/` | Parked per-task checkpoints (`<task_id>.json`) | Yes — drops parked in-flight tasks |
+| `checkpoint.lock` | Serializes concurrent checkpoint updates | Yes |
 | `adr.lock` | Coordinates decision numbering between processes | Yes |
 
 **In your home directory** (`~/.trace/`, or `$TRACE_HOME`):
