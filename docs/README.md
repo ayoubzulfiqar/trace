@@ -11,7 +11,7 @@ New here? Read [Getting started](USAGE.md). It takes about ten minutes.
 | Install trace and connect my agent | [Getting started](USAGE.md) |
 | Understand what trace indexes and how it stays current | [How it works](concepts.md) |
 | Set up Claude Code, Cursor, Codex, VS Code, and others | [Connecting agents](agents.md) |
-| Know what each of the 16 tools does and returns | [Tool reference](tools.md) |
+| Know what each of the 17 tools does and returns | [Tool reference](tools.md) |
 | Look up a command, flag, or exit code | [CLI reference](cli.md) |
 | Stop code from breaking my architecture | [Architectural rules](rules.md) |
 | Record why we made a decision | [Decision records](decisions.md) |
