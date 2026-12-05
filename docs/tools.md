@@ -1,6 +1,6 @@
 # Tool reference
 
-The 16 tools trace exposes over MCP: what each one is for, what you pass it, and what comes back. Your agent calls these; you rarely do.
+The 17 tools trace exposes over MCP: what each one is for, what you pass it, and what comes back. Your agent calls these; you rarely do.
 
 [Documentation index](README.md) · [Getting started](USAGE.md) · [How it works](concepts.md) · [CLI reference](cli.md)
 
@@ -13,7 +13,7 @@ Every tool returns JSON. Paths are relative to the project root (absolute paths 
 | [1. Code structure](#1-code-structure) | `get_symbol_outline`, `find_symbol`, `find_callers`, `find_callees`, `get_imports`, `find_importers`, `list_routes` |
 | [2. Guardrails](#2-guardrails) | `eval_plan`, `list_rules` |
 | [3. Decisions](#3-decisions) | `search_decisions`, `record_decision` |
-| [4. Session memory](#4-session-memory) | `record_session`, `get_recent_history`, `get_file_history` |
+| [4. Session memory & checkpoints](#4-session-memory) | `trace_checkpoint`, `record_session`, `get_recent_history`, `get_file_history` |
 | [5. Index control](#5-index-control) | `scan_incremental`, `scan_repo` |
 
 [6. Choosing the right tool](#6-choosing-the-right-tool) · [7. Errors](#7-errors)
@@ -292,6 +292,30 @@ Full format and workflow: [Decision records](decisions.md).
 
 ## 4. Session memory
 
+### `trace_checkpoint`
+
+Volatile cross-agent execution checkpoint stored in `.trace/checkpoint.json` (separate from permanent SQLite session history) so an agent interrupted by a rate limit or quota lockout can hand off cleanly to another agent or provider.
+
+| Argument | Type | Default | Meaning |
+|---|---|---|---|
+| `action` **(required)** | string | — | `"resume"`, `"save"`, or `"complete"` |
+| `task_id` | string | auto-generated | Task slug or identifier |
+| `goal` | string | — | Concise description of the overall task (required when starting a new checkpoint) |
+| `status` | string | `"in_progress"` | `"in_progress"`, `"blocked"`, or `"completed"` |
+| `last_agent` | string | MCP client name | Identifier of the agent/model writing the checkpoint |
+| `accomplished` | array | — | Completed steps/files (strings or `{"step": …, "files": […]}`) |
+| `vouch_status` | string | `"unverified"` | `"unverified"`, `"vouched"`, or `"failed"` |
+| `dead_ends` | array | — | Failed approaches or constraints discovered |
+| `next_step` | object | — | `{"file": …, "instruction": …, "line_hint": …}` |
+| `summary` | string | synthesized | Milestone summary recorded to permanent history on `"complete"` |
+| `replace` | boolean | `false` | Replace `accomplished`/`dead_ends` instead of appending on `"save"` |
+
+- **`resume`**: Loads `.trace/checkpoint.json` (quarantining corrupt JSON cleanly if needed, or returning `{"has_active_checkpoint": false, "status": "idle"}`), attaches compact codebase map (`code_context`, prioritized around `next_step.line_hint`), matching architectural rules (`rules_context`), relevant accepted ADRs (`decisions_context`), and runs **Git Lockout Reconciliation** (`git status --porcelain` + `git diff --stat`, content fingerprints, untracked file summaries, branch/`HEAD` drift, and automatic `eval_plan` checks reporting `dirty_violations` on `uncheckpointed_dirty_files`).
+- **`save`**: Incrementally creates or updates `.trace/checkpoint.json` and refreshes `updated_at` (ISO-8601 UTC).
+- **`complete`**: Records a milestone summary and touched files into permanent session history (`trace.db`) and clears `.trace/checkpoint.json`.
+
+**Use it** at every session start (`resume`), after every file edit or test run (`save`), and once verified (`complete`).
+
 ### `record_session`
 
 Log what this session did.
@@ -394,8 +418,9 @@ Re-parse every file, ignoring the cache. Takes no arguments; returns the same sh
 | "What are the rules here?" | `list_rules` |
 | "Why is it built this way?" | `search_decisions` |
 | "We just decided something." | `record_decision` |
+| "Where did the last agent stop?" | `trace_checkpoint` (`resume`) |
 | "What happened last time?" | `get_recent_history`, `get_file_history` |
-| "What did I just do?" | `record_session` |
+| "What did I just do?" | `trace_checkpoint` (`save` / `complete`), `record_session` |
 
 ## 7. Errors
 
