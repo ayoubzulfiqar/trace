@@ -702,6 +702,105 @@ pub struct SetupOptions {
     pub remove: bool,
     /// Pin this project root in the registered command.
     pub root: Option<PathBuf>,
+    /// Also write (or remove) the recommended trace workflow block in `AGENTS.md` / `CLAUDE.md`.
+    pub project_rules: bool,
+}
+
+const RULES_START: &str = "<!-- trace:rules:start -->";
+const RULES_END: &str = "<!-- trace:rules:end -->";
+
+const DEFAULT_PROJECT_RULES_BLOCK: &str = "\
+<!-- trace:rules:start -->
+## Using trace
+
+This project has the `trace` MCP server. Use it instead of reading files at random:
+
+- **Starting work:** call `trace_checkpoint` (`action: \"resume\"`) at the start of every session before editing files to recover any active checkpoint or uncommitted edits, and `get_recent_history` for earlier session context.
+- **Finding code:** `find_symbol`, `get_symbol_outline`, `find_callers`, `get_imports` instead of grep or opening files to look around.
+- **Before editing:** call `eval_plan` with the files you intend to change. If it returns violations, change the approach — do not work around the rule.
+- **Before changing an established pattern:** `search_decisions` to find out why it is the way it is.
+- **While working:** call `trace_checkpoint` (`action: \"save\"`) incrementally after every file edit or test run rather than waiting until the end of a task.
+- **Finishing:** call `trace_checkpoint` (`action: \"complete\"`) once the goal is finished and verified (or `record_session` for standalone work), and `record_decision` for any choice worth remembering.
+<!-- trace:rules:end -->";
+
+fn target_rules_file(project_root: &Path) -> PathBuf {
+    let agents_md = project_root.join("AGENTS.md");
+    if agents_md.is_file() {
+        return agents_md;
+    }
+    let claude_md = project_root.join("CLAUDE.md");
+    if claude_md.is_file() {
+        return claude_md;
+    }
+    agents_md
+}
+
+fn edit_project_rules_text(existing: &str, remove: bool) -> (String, Change) {
+    if let (Some(start), Some(end)) = (existing.find(RULES_START), existing.find(RULES_END)) {
+        if end >= start {
+            let after_end = end + RULES_END.len();
+            if remove {
+                let before = existing[..start].trim_end();
+                let after = existing[after_end..].trim_start();
+                let merged = match (before.is_empty(), after.is_empty()) {
+                    (true, true) => String::new(),
+                    (false, true) => format!("{before}\n"),
+                    (true, false) => format!("{after}\n"),
+                    (false, false) => format!("{before}\n\n{after}\n"),
+                };
+                return (merged, Change::Removed);
+            }
+            let current_block = &existing[start..after_end];
+            if current_block == DEFAULT_PROJECT_RULES_BLOCK {
+                return (existing.to_string(), Change::Unchanged);
+            }
+            let mut updated = String::new();
+            updated.push_str(&existing[..start]);
+            updated.push_str(DEFAULT_PROJECT_RULES_BLOCK);
+            updated.push_str(&existing[after_end..]);
+            if !updated.ends_with('\n') {
+                updated.push('\n');
+            }
+            return (updated, Change::Updated);
+        }
+    }
+
+    if remove {
+        return (existing.to_string(), Change::NotPresent);
+    }
+
+    let trimmed = existing.trim_end();
+    let updated = if trimmed.is_empty() {
+        format!("{DEFAULT_PROJECT_RULES_BLOCK}\n")
+    } else {
+        format!("{trimmed}\n\n{DEFAULT_PROJECT_RULES_BLOCK}\n")
+    };
+    (updated, Change::Added)
+}
+
+/// Add, update, or remove the marked trace workflow instructions in `AGENTS.md` (or existing `CLAUDE.md`).
+pub fn apply_project_rules(
+    project_root: &Path,
+    dry_run: bool,
+    remove: bool,
+) -> Result<(PathBuf, Change)> {
+    if crate::root::is_broad_root(project_root) {
+        return Err(anyhow!(
+            "refusing to write project rules in {}: pass a project directory",
+            project_root.display()
+        ));
+    }
+    let path = target_rules_file(project_root);
+    let existing = if path.is_file() {
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?
+    } else {
+        String::new()
+    };
+    let (next, change) = edit_project_rules_text(&existing, remove);
+    if change.writes() && !dry_run {
+        write_config(&path, &next)?;
+    }
+    Ok((path, change))
 }
 
 /// Register (or remove) trace with every discovered agent.
@@ -713,7 +812,7 @@ pub fn run(options: &SetupOptions) -> Result<()> {
         args.push(root.display().to_string());
     }
     let agents = discover_agents();
-    if agents.is_empty() {
+    if agents.is_empty() && !options.project_rules {
         println!("No supported AI agents found on this system.");
         println!(
             "Supported: {}",
@@ -765,6 +864,23 @@ pub fn run(options: &SetupOptions) -> Result<()> {
         }
     }
 
+    if options.project_rules {
+        let project_root = match &options.root {
+            Some(r) => r.clone(),
+            None => {
+                let cwd = std::env::current_dir().context("cannot determine current directory")?;
+                crate::root::resolve(None, &cwd).unwrap_or(cwd)
+            }
+        };
+        let (path, change) = apply_project_rules(&project_root, options.dry_run, options.remove)?;
+        let mark = if change.writes() { "✓" } else { "=" };
+        println!(
+            "{mark} Project rules ({}): {}",
+            path.display(),
+            change.describe(options.dry_run)
+        );
+    }
+
     println!();
     if options.dry_run {
         println!("Dry run: nothing was written.");
@@ -782,6 +898,25 @@ pub fn run(options: &SetupOptions) -> Result<()> {
         let path = write_discovery_registry(&binary, &args, &registered)?;
         println!("Discovery registry written to {}", display_path(&path));
         if !global_only.is_empty() {
+            if options.project_rules {
+                let project_root = match &options.root {
+                    Some(r) => r.clone(),
+                    None => {
+                        let cwd = std::env::current_dir()
+                            .context("cannot determine current directory")?;
+                        crate::root::resolve(None, &cwd).unwrap_or(cwd)
+                    }
+                };
+                let (path, change) =
+                    apply_project_rules(&project_root, options.dry_run, options.remove)?;
+                let mark = if change.writes() { "✓" } else { "=" };
+                println!(
+                    "{mark} Project rules ({}): {}",
+                    path.display(),
+                    change.describe(options.dry_run)
+                );
+            }
+
             println!();
             println!(
                 "Note: {} start MCP servers without a project directory. Re-run with `trace setup --root /path/to/project`, \
@@ -1142,5 +1277,40 @@ mod tests {
     fn resolve_trace_binary_finds_an_existing_file() {
         let path = resolve_trace_binary().unwrap();
         assert!(path.is_file());
+    }
+
+    #[test]
+    fn apply_project_rules_is_idempotent_and_reversible() {
+        let dir = TempDir::new().unwrap();
+        let (path, change) = apply_project_rules(dir.path(), false, false).unwrap();
+        assert_eq!(path, dir.path().join("AGENTS.md"));
+        assert_eq!(change, Change::Added);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("trace_checkpoint"));
+        assert!(text.contains(RULES_START));
+
+        // Second run is a no-op.
+        let (_, change2) = apply_project_rules(dir.path(), false, false).unwrap();
+        assert_eq!(change2, Change::Unchanged);
+
+        // Removing strips only the trace block, preserving user content.
+        std::fs::write(&path, format!("# Custom Rules\n\n{text}")).unwrap();
+        let (_, removed) = apply_project_rules(dir.path(), false, true).unwrap();
+        assert_eq!(removed, Change::Removed);
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.contains("# Custom Rules"));
+        assert!(!after.contains(RULES_START));
+    }
+
+    #[test]
+    fn apply_project_rules_prefers_existing_claude_md_when_agents_md_absent() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("CLAUDE.md"), "# Team Rules\n").unwrap();
+        let (path, change) = apply_project_rules(dir.path(), false, false).unwrap();
+        assert_eq!(path, dir.path().join("CLAUDE.md"));
+        assert_eq!(change, Change::Added);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# Team Rules"));
+        assert!(text.contains("trace_checkpoint"));
     }
 }
