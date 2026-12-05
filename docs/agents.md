@@ -179,21 +179,22 @@ Each entry gets its own index, daemon and history. `TRACE_ROOT` in the entry's `
 
 ## 6. Telling agents to use trace
 
-Registering the server makes the tools available; it does not make the agent reach for them. One short instruction in your project's agent file — `CLAUDE.md`, `AGENTS.md`, `.cursorrules`, or whatever your agent reads — turns them into a habit:
+Registering the server makes the tools available; it does not make the agent reach for them. Run `trace setup --project-rules` to add the marked workflow block to `AGENTS.md` (or existing `CLAUDE.md`), or paste one short instruction into your project's agent file (`CLAUDE.md`, `AGENTS.md`, `.cursorrules`):
 
 ```markdown
 ## Using trace
 
 This project has the `trace` MCP server. Use it instead of reading files at random:
 
-- **Starting work:** call `get_recent_history` to see what earlier sessions did.
+- **Starting work:** call `trace_checkpoint` (`action: "resume"`) at the start of every session before editing files (to recover any interrupted task checkpoint and uncommitted edits), and `get_recent_history` to see what earlier sessions did.
 - **Finding code:** `find_symbol`, `get_symbol_outline`, `find_callers`, `get_imports`
   instead of grep or opening files to look around.
 - **Before editing:** call `eval_plan` with the files you intend to change. If it
   returns violations, change the approach — do not work around the rule.
 - **Before changing an established pattern:** `search_decisions` to find out why it
   is the way it is.
-- **Finishing:** `record_session` with a summary and the files you touched and why.
+- **While working:** call `trace_checkpoint` (`action: "save"`) incrementally after every file edit or test run rather than waiting until the end of a task.
+- **Finishing:** call `trace_checkpoint` (`action: "complete"`) once the goal is finished and verified (or `record_session` for standalone work).
   `record_decision` for any choice worth remembering.
 ```
 
