@@ -24,7 +24,8 @@ Every `trace` command, what it prints, and what it exits with.
 |---|---|
 | `trace scan` | Index the project and print statistics |
 | `trace check` | Enforce architectural rules; non-zero exit on violations |
-| `trace status` | Show project, index, rules, decisions, history and daemon state |
+| `trace status` | Show project, index, rules, decisions, history, checkpoint and daemon state |
+| `trace checkpoint` | Inspect or clear the active volatile checkpoint (`.trace/checkpoint.json`) |
 | `trace setup` | Register trace with installed AI agents |
 | `trace list-agents` | List detected agents (changes nothing) |
 | `trace serve` | Serve MCP over stdio — agents run this, not you |
@@ -148,17 +149,20 @@ trace status --json | jq -r '.indexed_files'
 ## 5. `trace setup` and `trace list-agents`
 
 ```
-trace setup [--dry-run] [--remove] [--root <ROOT>]
+trace setup [--dry-run] [--remove] [--root <ROOT>] [--project-rules]
 trace list-agents
+trace checkpoint status [--json] [ROOT]
+trace checkpoint clear [--json] [ROOT]
 ```
 
-`trace setup` finds installed agents and adds a trace MCP server entry to each one's configuration.
+`trace setup` finds installed agents and adds a trace MCP server entry to each one's configuration. With `--project-rules`, it also writes (or removes with `--remove`) a marked workflow block in `AGENTS.md` (or existing `CLAUDE.md`).
 
 | Option | Effect |
 |---|---|
 | `--dry-run` | Print what would change; write nothing |
 | `--remove` | Remove the trace entry from every agent |
 | `--root <ROOT>` | Pin one project into the registered command, for agents that start without a working directory |
+| `--project-rules` | Write or update the marked trace workflow instructions in `AGENTS.md` (or existing `CLAUDE.md`) |
 
 ```console
 $ trace setup
