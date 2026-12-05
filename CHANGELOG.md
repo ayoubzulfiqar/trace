@@ -4,6 +4,23 @@ All notable changes to trace are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+## [2.9.0] — 2026-12-05
+
+Code intelligence graph queries, MCP resources and prompts, richer architectural invariants, multi-task checkpointing, and CLI workflow diagnostics.
+
+### Added
+
+- **Multi-task checkpoints, objective verification & handoff metrics:**
+  - `trace_checkpoint` now supports `list` and `vouch` actions, parks parallel tasks under `.trace/checkpoints/<task_id>.json`, tracks `handoff_count` / `agents`, and records completion metrics in `trace.db` (`SCHEMA_V3` `checkpoint_history`).
+  - `resume` includes bounded unified diff hunks (`dirty_diff_preview`) and overlapping symbol names (`dirty_symbols`).
+- **Code intelligence & MCP protocol completeness:**
+  - Added `find_impact`, `find_cycles`, and `get_repo_overview` tools (20 MCP tools total), backed by cached `resolved_importers_map` and iterative Tarjan SCC cycle detection in `StructuralGraph`.
+  - Populated MCP `resources/list` + `resources/read` (`trace://checkpoint`, `trace://rules`, `trace://routes`, `trace://overview`, `trace://decisions`) and `prompts/list` + `prompts/get` (`resume-handoff`, `plan-change`, `architecture-audit`).
+- **Richer architectural invariants:**
+  - Added `allowed_importers`, `max_lines`, `max_symbols`, `forbid_cycles`, and `forbidden_patterns` to `ArchitecturalRule`, plus `invariant::suggest_rules`.
+- **Daemon & CLI workflow tooling:**
+  - Added background `trace-watcher` refresh in `trace daemon`, `trace init`, `trace doctor`, `trace history prune`, `trace check --cycles --vouch`, and `trace checkpoint list|vouch`.
+
 ## [2.8.0] — 2026-12-05
 
 Cross-agent execution checkpointing, git lockout reconciliation, and CLI/bootstrap workflow support.
@@ -235,6 +252,7 @@ A ground-up audit and rewrite of the engine, protocol layer, transport and tooli
 
 - The initial MCP server: tree-sitter/syn structural extraction, `.architectural-rules.json` constraint engine, Markdown ADRs, and SQLite execution memory.
 
+[2.9.0]: https://github.com/ayoubzulfiqar/trace/releases/tag/v2.9.0
 [2.8.0]: https://github.com/ayoubzulfiqar/trace/releases/tag/v2.8.0
 [2.7.0]: https://github.com/ayoubzulfiqar/trace/releases/tag/v2.7.0
 [2.6.9]: https://github.com/ayoubzulfiqar/trace/releases/tag/v2.6.9
