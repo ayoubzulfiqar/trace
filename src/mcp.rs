@@ -6,7 +6,8 @@
 //!   `scan_repo`, `scan_incremental`
 //! - Phase 2 (guardrails): `eval_plan`, `list_rules`
 //! - Phase 3 (decisions): `search_decisions`, `record_decision`
-//! - Phase 4 (memory): `record_session`, `get_recent_history`, `get_file_history`
+//! - Phase 4 (memory): `record_session`, `get_recent_history`, `get_file_history`,
+//!   `trace_checkpoint`
 //!
 //! [`Server`] is `Send + Sync`: the daemon shares one instance across all
 //! connections. The structural index is loaded from SQLite on first use and
@@ -15,9 +16,12 @@
 //! (stdio, Unix socket daemon, shim) lives in `daemon.rs`.
 
 use crate::adr::{self, NewDecision, SearchOptions};
+use crate::checkpoint::{
+    self, AccomplishedEntry, CheckpointStatus, NextStep, SaveCheckpointInput, VouchStatus,
+};
 use crate::humanize::{age_label, now_ms};
 use crate::invariant::{self, PlannedFile};
-use crate::model::{DecisionStatus, SessionRecord, TouchedFileRecord};
+use crate::model::{DecisionStatus, HistoricalEvent, SessionRecord, TouchedFileRecord};
 use crate::root::{is_broad_root, resolve_in_root};
 use crate::scan::{self, ScanStats};
 use crate::store::TraceStore;
@@ -43,13 +47,14 @@ pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
 
 const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_millis(1500);
 
-const INSTRUCTIONS: &str = "trace is this repository's architectural memory: an always-fresh index of symbols, imports, call graph and HTTP routes; the project's architectural rules; its decision records (ADRs); and a log of past agent sessions.\n\
+const INSTRUCTIONS: &str = "trace is this repository's architectural memory: an always-fresh index of symbols, imports, call graph and HTTP routes; the project's architectural rules; its decision records (ADRs); volatile cross-agent task checkpoints; and a log of past agent sessions.\n\
 Suggested workflow:\n\
-1. At session start call get_recent_history to recover context from earlier sessions.\n\
+1. At the start of every session before editing files, call trace_checkpoint (action: \"resume\") to recover any interrupted task checkpoint and uncommitted edits, and get_recent_history for earlier session context.\n\
 2. Navigate with find_symbol, get_symbol_outline, find_callers/find_callees, get_imports/find_importers instead of reading whole files.\n\
 3. Before editing, call eval_plan with the files you intend to touch (optionally with proposed content) and search_decisions for the area you are changing.\n\
-4. After a significant architectural choice, call record_decision.\n\
-5. Before finishing, call record_session with a summary and the files you touched.";
+4. Call trace_checkpoint (action: \"save\") incrementally after every file edit or test run rather than waiting until the end of a task.\n\
+5. After a significant architectural choice, call record_decision.\n\
+6. Once the goal is finished and verified, call trace_checkpoint (action: \"complete\") to archive the milestone into permanent history and clear the active checkpoint (or record_session for standalone work).";
 
 // ── JSON-RPC plumbing ──────────────────────────────────────────────────────────
 
@@ -645,6 +650,15 @@ static TOOLS: &[ToolSpec] = &[
         handler: tool_file_history,
     },
     ToolSpec {
+        name: "trace_checkpoint",
+        title: "Execution checkpoint",
+        description: "Volatile cross-agent checkpoint (.trace/checkpoint.json): 'resume' at session start (loads checkpoint, codebase/rule context, and git uncommitted changes), 'save' incrementally after each edit/test run, 'complete' when verified to record into permanent history and clear.",
+        read_only: false,
+        idempotent: false,
+        schema: schema_checkpoint,
+        handler: tool_checkpoint,
+    },
+    ToolSpec {
         name: "scan_repo",
         title: "Rebuild index",
         description: "Rebuild the structural index from scratch (re-parse every file). Rarely needed: the index refreshes itself incrementally before every query.",
@@ -862,6 +876,50 @@ fn schema_file_history() -> Value {
         "type": "object",
         "properties": { "path": path_prop("File"), "limit": limit_prop(20, 200) },
         "required": ["path"],
+    })
+}
+
+fn schema_checkpoint() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "action": { "type": "string", "enum": ["save", "resume", "complete"], "description": "Checkpoint lifecycle action" },
+            "task_id": { "type": "string", "description": "Task slug or identifier (auto-generated if omitted on first save)" },
+            "goal": { "type": "string", "description": "Concise task goal (required when starting a new checkpoint)" },
+            "status": { "type": "string", "enum": ["in_progress", "blocked", "completed"] },
+            "last_agent": { "type": "string", "description": "Agent/model identifier (defaults to MCP client name)" },
+            "accomplished": {
+                "type": "array",
+                "description": "Completed steps/files (string or {step, files})",
+                "items": {
+                    "anyOf": [
+                        { "type": "string" },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "step": { "type": "string" },
+                                "files": { "type": "array", "items": { "type": "string" } }
+                            },
+                            "required": ["step"]
+                        }
+                    ]
+                }
+            },
+            "vouch_status": { "type": "string", "enum": ["unverified", "vouched", "failed"] },
+            "dead_ends": { "type": "array", "items": { "type": "string" }, "description": "Failed approaches or constraints discovered" },
+            "next_step": {
+                "type": "object",
+                "properties": {
+                    "file": { "type": "string" },
+                    "instruction": { "type": "string" },
+                    "line_hint": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["file", "instruction"]
+            },
+            "summary": { "type": "string", "description": "Optional milestone summary for 'complete'" },
+            "replace": { "type": "boolean", "default": false, "description": "Replace accomplished/dead_ends instead of appending on save" }
+        },
+        "required": ["action"],
     })
 }
 
@@ -1559,6 +1617,416 @@ fn tool_file_history(s: &Server, _: &Session, a: &Args) -> ToolResult {
     Ok(json!({ "file": rel, "sessions": items }))
 }
 
+fn parse_checkpoint_status(raw: Option<&str>) -> Result<Option<CheckpointStatus>, String> {
+    raw.map(|v| match v.trim().to_ascii_lowercase().as_str() {
+        "in_progress" => Ok(CheckpointStatus::InProgress),
+        "blocked" => Ok(CheckpointStatus::Blocked),
+        "completed" => Ok(CheckpointStatus::Completed),
+        _ => Err(format!(
+            "invalid status '{v}' (expected in_progress, blocked, or completed)"
+        )),
+    })
+    .transpose()
+}
+
+fn parse_vouch_status(raw: Option<&str>) -> Result<Option<VouchStatus>, String> {
+    raw.map(|v| match v.trim().to_ascii_lowercase().as_str() {
+        "unverified" => Ok(VouchStatus::Unverified),
+        "vouched" => Ok(VouchStatus::Vouched),
+        "failed" => Ok(VouchStatus::Failed),
+        _ => Err(format!(
+            "invalid vouch_status '{v}' (expected unverified, vouched, or failed)"
+        )),
+    })
+    .transpose()
+}
+
+fn parse_accomplished_arg(a: &Args) -> Result<Option<Vec<AccomplishedEntry>>, String> {
+    let Some(raw) = a.get("accomplished") else {
+        return Ok(None);
+    };
+    let Value::Array(items) = raw else {
+        return Err("argument 'accomplished' must be an array".into());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            Value::String(s) => out.push(AccomplishedEntry::Text(s.clone())),
+            Value::Object(obj) => {
+                let step = obj
+                    .get("step")
+                    .and_then(Value::as_str)
+                    .ok_or("each object in 'accomplished' needs a string 'step'")?
+                    .to_string();
+                let files = match obj.get("files") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(arr)) => arr
+                        .iter()
+                        .map(|v| {
+                            v.as_str()
+                                .map(str::to_string)
+                                .ok_or_else(|| "'accomplished[].files' must contain strings".into())
+                        })
+                        .collect::<Result<Vec<_>, String>>()?,
+                    Some(_) => return Err("'accomplished[].files' must be an array".into()),
+                };
+                out.push(AccomplishedEntry::Step { step, files });
+            }
+            _ => {
+                return Err("'accomplished' items must be strings or {step, files} objects".into())
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+fn parse_next_step_arg(a: &Args) -> Result<Option<NextStep>, String> {
+    let Some(raw) = a.get("next_step") else {
+        return Ok(None);
+    };
+    let Value::Object(obj) = raw else {
+        return Err("argument 'next_step' must be an object".into());
+    };
+    let file = obj
+        .get("file")
+        .and_then(Value::as_str)
+        .ok_or("argument 'next_step.file' must be a string")?
+        .to_string();
+    let instruction = obj
+        .get("instruction")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("argument 'next_step.instruction' must be a non-empty string")?
+        .to_string();
+    let line_hint = match obj.get("line_hint") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => {
+            let line = n
+                .as_u64()
+                .filter(|&v| v >= 1)
+                .ok_or("argument 'next_step.line_hint' must be a positive integer")?;
+            Some(line as usize)
+        }
+        Some(_) => return Err("argument 'next_step.line_hint' must be an integer".into()),
+    };
+    Ok(Some(NextStep {
+        file,
+        instruction,
+        line_hint,
+    }))
+}
+
+fn build_resume_context(
+    s: &Server,
+    files: &[String],
+    next_hint: Option<(&str, Option<usize>)>,
+) -> (Value, Value, Option<String>) {
+    let mut code_map = Map::new();
+    let mut rules_map = Map::new();
+    let mut rules_error = None;
+    let capped: Vec<String> = files.iter().take(12).cloned().collect();
+
+    if let Ok(graph) = s.graph() {
+        for rel in &capped {
+            if let Some(indexed) = graph.file(rel) {
+                let mut selected: Vec<&Symbol> = indexed.facts.symbols.iter().collect();
+                let hint = next_hint.and_then(|(f, h)| (f == rel).then_some(h).flatten());
+                if selected.len() > 25 {
+                    if let Some(target_line) = hint {
+                        selected.sort_by_key(|sym| (sym.line.abs_diff(target_line), sym.line));
+                        selected.truncate(25);
+                        selected.sort_by_key(|sym| sym.line);
+                    } else {
+                        selected.truncate(25);
+                    }
+                }
+                let symbols: Vec<Value> = selected
+                    .into_iter()
+                    .map(|sym| json!({ "name": sym.name, "kind": sym.kind, "line": sym.line }))
+                    .collect();
+                let importers: Vec<String> = graph
+                    .find_importers(rel)
+                    .into_iter()
+                    .take(10)
+                    .map(|h| h.import.from_file.to_string())
+                    .collect();
+                let mut entry = json!({ "symbols": symbols });
+                if !importers.is_empty() {
+                    entry["importers"] = json!(importers);
+                }
+                code_map.insert(rel.clone(), entry);
+            }
+        }
+    }
+
+    match invariant::rules_for_paths(&s.root, &capped) {
+        Ok((grouped, _)) => {
+            for entry in grouped {
+                let compact: Vec<Value> = entry
+                    .rules
+                    .into_iter()
+                    .map(|r| {
+                        let mut v = json!({
+                            "id": r.id,
+                            "severity": r.severity,
+                            "message": r.message,
+                        });
+                        if !r.forbidden_imports.is_empty() {
+                            v["forbidden_imports"] = json!(r.forbidden_imports);
+                        }
+                        if !r.required_imports.is_empty() {
+                            v["required_imports"] = json!(r.required_imports);
+                        }
+                        if !r.forbidden_symbols.is_empty() {
+                            v["forbidden_symbols"] = json!(r.forbidden_symbols);
+                        }
+                        if r.frozen {
+                            v["frozen"] = json!(true);
+                        }
+                        v
+                    })
+                    .collect();
+                rules_map.insert(entry.file, Value::Array(compact));
+            }
+        }
+        Err(err) => {
+            rules_error = Some(err);
+        }
+    }
+
+    (
+        Value::Object(code_map),
+        Value::Object(rules_map),
+        rules_error,
+    )
+}
+
+fn attach_dirty_eval(out: &mut Value, root: &Path, dirty: &[checkpoint::DirtyFile]) {
+    let planned: Vec<PlannedFile> = dirty
+        .iter()
+        .filter(|d| !d.git_status.contains('D'))
+        .map(|d| PlannedFile::path(d.path.clone()))
+        .collect();
+    if planned.is_empty() {
+        return;
+    }
+    let eval = invariant::eval_plan(root, &planned);
+    if !eval.violations.is_empty() || eval.config_error.is_some() {
+        out["dirty_plan_allowed"] = json!(eval.allowed);
+        out["dirty_violations"] = json!(eval.violations);
+        if let Some(err) = eval.config_error {
+            out["dirty_rules_error"] = json!(err);
+        }
+    }
+}
+
+fn resume_decisions_context(root: &Path, goal: &str) -> Vec<Value> {
+    adr::search(
+        root,
+        &SearchOptions {
+            query: goal,
+            status: Some("accepted"),
+            limit: 3,
+        },
+    )
+    .into_iter()
+    .map(|(r, _)| {
+        json!({
+            "id": r.id,
+            "title": r.title,
+            "decision": truncate_text(&r.decision, 300),
+            "path": r.path,
+        })
+    })
+    .collect()
+}
+
+fn synthesize_completion_summary(cp: &checkpoint::Checkpoint) -> String {
+    let steps: Vec<String> = cp
+        .accomplished
+        .iter()
+        .map(|item| match item {
+            AccomplishedEntry::Text(t) => t.clone(),
+            AccomplishedEntry::Step { step, .. } => step.clone(),
+        })
+        .collect();
+    if steps.is_empty() {
+        format!("Completed task '{}': {}", cp.task_id, cp.goal)
+    } else {
+        format!(
+            "Completed task '{}': {} ({})",
+            cp.task_id,
+            cp.goal,
+            steps.join("; ")
+        )
+    }
+}
+
+fn tool_checkpoint(s: &Server, session: &Session, a: &Args) -> ToolResult {
+    let action = a.required_str("action")?.trim().to_ascii_lowercase();
+    match action.as_str() {
+        "save" => {
+            let dead_ends = match a.get("dead_ends") {
+                None => None,
+                Some(_) => Some(a.string_list("dead_ends")?),
+            };
+            let input = SaveCheckpointInput {
+                task_id: a.opt_str("task_id")?.map(str::to_string),
+                goal: a.opt_str("goal")?.map(str::to_string),
+                status: parse_checkpoint_status(a.opt_str("status")?)?,
+                last_agent: a
+                    .opt_str("last_agent")?
+                    .map(str::to_string)
+                    .or_else(|| session.client_name.clone()),
+                accomplished: parse_accomplished_arg(a)?,
+                vouch_status: parse_vouch_status(a.opt_str("vouch_status")?)?,
+                dead_ends,
+                next_step: parse_next_step_arg(a)?,
+                replace: a.bool("replace", false)?,
+            };
+            let cp = checkpoint::save_checkpoint(&s.root, input)?;
+            Ok(json!({
+                "saved": true,
+                "task_id": cp.task_id,
+                "status": cp.status,
+                "vouch_status": cp.vouch_status,
+                "updated_at": cp.updated_at,
+                "accomplished_count": cp.accomplished.len(),
+                "dead_ends_count": cp.dead_ends.len(),
+            }))
+        }
+        "resume" => {
+            let outcome = checkpoint::load_checkpoint_or_quarantine(&s.root)?;
+            let git = checkpoint::reconcile_with_checkpoint(&s.root, outcome.checkpoint.as_ref());
+            let Some(cp) = outcome.checkpoint else {
+                let mut out = json!({
+                    "has_active_checkpoint": false,
+                    "status": "idle",
+                    "git_available": git.git_available,
+                    "uncheckpointed_dirty_files": git.uncheckpointed_dirty_files,
+                });
+                if !git.diff_summary.is_empty() {
+                    out["diff_summary"] = json!(git.diff_summary);
+                }
+                if let Some(moved) = outcome.quarantined_corrupt {
+                    out["recovered_corrupt_checkpoint"] = json!(moved);
+                }
+                attach_dirty_eval(&mut out, &s.root, &git.uncheckpointed_dirty_files);
+                return Ok(out);
+            };
+
+            let mut relevant_files = checkpoint::referenced_files(&cp);
+            for dirty in &git.uncheckpointed_dirty_files {
+                if !relevant_files.contains(&dirty.path) {
+                    relevant_files.push(dirty.path.clone());
+                }
+            }
+            let next_hint = cp
+                .next_step
+                .as_ref()
+                .map(|n| (n.file.as_str(), n.line_hint));
+            let (code_context, rules_context, rules_error) =
+                build_resume_context(s, &relevant_files, next_hint);
+
+            // Omit internal file fingerprints from the MCP response to save tokens.
+            let mut cp_view = serde_json::to_value(&cp).map_err(|e| e.to_string())?;
+            if let Some(obj) = cp_view.as_object_mut() {
+                obj.remove("dirty_fingerprints");
+            }
+
+            let mut out = json!({
+                "has_active_checkpoint": true,
+                "checkpoint": cp_view,
+                "code_context": code_context,
+                "rules_context": rules_context,
+                "git_available": git.git_available,
+                "uncheckpointed_dirty_files": git.uncheckpointed_dirty_files,
+            });
+            if !git.diff_summary.is_empty() {
+                out["diff_summary"] = json!(git.diff_summary);
+            }
+            if let Some(drift) = git.git_drift {
+                out["git_drift"] = json!(drift);
+            }
+            if let Some(err) = rules_error {
+                out["rules_error"] = json!(err);
+            }
+            let decisions = resume_decisions_context(&s.root, &cp.goal);
+            if !decisions.is_empty() {
+                out["decisions_context"] = json!(decisions);
+            }
+            attach_dirty_eval(&mut out, &s.root, &git.uncheckpointed_dirty_files);
+            Ok(out)
+        }
+        "complete" => {
+            let cp = checkpoint::load_checkpoint(&s.root)?
+                .ok_or_else(|| "no active checkpoint to complete".to_string())?;
+            let summary = a
+                .opt_str("summary")?
+                .map(|v| v.trim().to_string())
+                .unwrap_or_else(|| synthesize_completion_summary(&cp));
+            let agent = a
+                .opt_str("last_agent")?
+                .map(str::to_string)
+                .or_else(|| cp.last_agent.clone())
+                .or_else(|| session.client_name.clone())
+                .unwrap_or_else(|| "agent".to_string());
+            let session_id = generate_session_id();
+            let files = checkpoint::referenced_files(&cp);
+            let mut touched = Vec::new();
+            for rel in &files {
+                if let Ok(resolved) = resolve_in_root(&s.root, rel) {
+                    if !resolved.rel.is_empty() {
+                        touched.push(TouchedFileRecord {
+                            session_id: session_id.clone(),
+                            file_path: resolved.rel,
+                            change_reason: format!("task '{}': {}", cp.task_id, cp.goal),
+                        });
+                    }
+                }
+            }
+            let ts = now_ms();
+            let record = SessionRecord {
+                session_id: session_id.clone(),
+                timestamp_ms: ts,
+                agent_name: agent.clone(),
+                summary: summary.clone(),
+            };
+            {
+                let mut store = lock(&s.store);
+                store
+                    .record_session(&record, &touched)
+                    .map_err(|e| format!("failed to record completed checkpoint: {e}"))?;
+                let _ = store.log_event(&HistoricalEvent {
+                    session_id: session_id.clone(),
+                    timestamp_ms: ts,
+                    agent_name: agent.clone(),
+                    event_type: "checkpoint_complete".to_string(),
+                    detail: json!({
+                        "task_id": cp.task_id,
+                        "goal": cp.goal,
+                        "vouch_status": cp.vouch_status,
+                        "accomplished_count": cp.accomplished.len(),
+                        "dead_ends_count": cp.dead_ends.len(),
+                    }),
+                });
+            }
+            checkpoint::clear_checkpoint(&s.root)?;
+            Ok(json!({
+                "completed": true,
+                "task_id": cp.task_id,
+                "session_id": session_id,
+                "agent_name": agent,
+                "recorded_files": touched.len(),
+                "summary": summary,
+            }))
+        }
+        _ => Err(format!(
+            "invalid action '{action}' (expected save, resume, or complete)"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2126,5 +2594,384 @@ mod tests {
     fn session_ids_are_unique() {
         let ids: HashSet<String> = (0..200).map(|_| generate_session_id()).collect();
         assert_eq!(ids.len(), 200);
+    }
+
+    fn init_git(dir: &Path) {
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test User"]);
+        run(&["add", "."]);
+        run(&["commit", "-m", "initial"]);
+    }
+
+    #[test]
+    fn initialize_instructions_include_checkpoint_rules() {
+        let (_dir, server) = project(&[]);
+        let mut session = Session::default();
+        let resp = rpc(
+            &server,
+            &mut session,
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}),
+        )
+        .unwrap();
+        let instructions = resp["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("trace_checkpoint"), "{instructions}");
+        assert!(instructions.contains("resume"), "{instructions}");
+        assert!(instructions.contains("save"), "{instructions}");
+        assert!(instructions.contains("complete"), "{instructions}");
+    }
+
+    #[test]
+    fn checkpoint_save_resume_and_complete_lifecycle() {
+        let (dir, server) = project(&[
+            ("src/controllers/users.rs", "pub fn list_users() {}\n"),
+            (
+                ".architectural-rules.json",
+                r#"{"rules":[{"id":"no-db-in-controllers","target_path":"src/controllers/**","forbidden_imports":["crate::db"],"severity":"deny","message":"Use services"}]}"#,
+            ),
+        ]);
+        init_git(dir.path());
+        let mut session = initialized(&server, "2025-06-18");
+
+        // Resume when nothing is active returns a clean idle status.
+        let (idle, err) = call(
+            &server,
+            &mut session,
+            "trace_checkpoint",
+            json!({"action": "resume"}),
+        );
+        assert!(!err, "{idle}");
+        assert_eq!(idle["has_active_checkpoint"], false);
+        assert_eq!(idle["status"], "idle");
+
+        // Initial save by Hermes Agent.
+        let (s1, err) = call(
+            &server,
+            &mut session,
+            "trace_checkpoint",
+            json!({
+                "action": "save",
+                "task_id": "users-service",
+                "goal": "Move users controller to service layer",
+                "last_agent": "hermes-agent",
+                "accomplished": [{"step": "Audited list_users", "files": ["src/controllers/users.rs"]}],
+                "vouch_status": "unverified",
+                "dead_ends": ["Direct pool import violates no-db-in-controllers"],
+                "next_step": {"file": "src/controllers/users.rs", "instruction": "Call service::list_users", "line_hint": 1}
+            }),
+        );
+        assert!(!err, "{s1}");
+        assert_eq!(s1["saved"], true);
+        assert_eq!(s1["task_id"], "users-service");
+        assert!(dir.path().join(".trace/checkpoint.json").is_file());
+
+        // Incremental update by same or different agent.
+        std::thread::sleep(Duration::from_millis(5));
+        let (s2, err) = call(
+            &server,
+            &mut session,
+            "trace_checkpoint",
+            json!({
+                "action": "save",
+                "vouch_status": "vouched",
+                "accomplished": ["Verified compilation"]
+            }),
+        );
+        assert!(!err, "{s2}");
+        assert_eq!(s2["accomplished_count"], 2);
+        assert_eq!(s2["vouch_status"], "vouched");
+
+        // Resume attaches codebase map context and matching rules, with clean git state.
+        let (resumed_clean, err) = call(
+            &server,
+            &mut session,
+            "trace_checkpoint",
+            json!({"action": "resume"}),
+        );
+        assert!(!err, "{resumed_clean}");
+        assert_eq!(resumed_clean["has_active_checkpoint"], true);
+        assert_eq!(resumed_clean["checkpoint"]["task_id"], "users-service");
+        assert_eq!(resumed_clean["checkpoint"]["vouch_status"], "vouched");
+        assert_eq!(
+            resumed_clean["code_context"]["src/controllers/users.rs"]["symbols"][0]["name"],
+            "list_users"
+        );
+        assert_eq!(
+            resumed_clean["rules_context"]["src/controllers/users.rs"][0]["id"],
+            "no-db-in-controllers"
+        );
+        assert_eq!(resumed_clean["uncheckpointed_dirty_files"], json!([]));
+
+        // Simulate 429 lockout mid-edit after checkpoint save.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(
+            dir.path().join("src/controllers/users.rs"),
+            "pub fn list_users() {}\npub fn partial_edit() {}\n",
+        )
+        .unwrap();
+
+        let (resumed_dirty, err) = call(
+            &server,
+            &mut session,
+            "trace_checkpoint",
+            json!({"action": "resume"}),
+        );
+        assert!(!err, "{resumed_dirty}");
+        assert_eq!(
+            resumed_dirty["uncheckpointed_dirty_files"][0]["path"],
+            "src/controllers/users.rs"
+        );
+        assert!(resumed_dirty["diff_summary"]
+            .as_str()
+            .unwrap()
+            .contains("src/controllers/users.rs"));
+
+        // Complete writes milestone to permanent history and clears checkpoint.json.
+        let (done, err) = call(
+            &server,
+            &mut session,
+            "trace_checkpoint",
+            json!({
+                "action": "complete",
+                "summary": "Moved users controller onto service layer and verified tests"
+            }),
+        );
+        assert!(!err, "{done}");
+        assert_eq!(done["completed"], true);
+        assert_eq!(done["task_id"], "users-service");
+        assert!(!dir.path().join(".trace/checkpoint.json").exists());
+
+        let (hist, _) = call(&server, &mut session, "get_recent_history", json!({}));
+        assert_eq!(hist["total_sessions"], 1);
+        assert!(hist["history"][0]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Moved users controller onto service layer"));
+
+        let (fhist, _) = call(
+            &server,
+            &mut session,
+            "get_file_history",
+            json!({"path": "src/controllers/users.rs"}),
+        );
+        assert_eq!(fhist["sessions"].as_array().unwrap().len(), 1);
+
+        let (after_complete, err) = call(
+            &server,
+            &mut session,
+            "trace_checkpoint",
+            json!({"action": "resume"}),
+        );
+        assert!(!err, "{after_complete}");
+        assert_eq!(after_complete["has_active_checkpoint"], false);
+    }
+
+    #[test]
+    fn checkpoint_rejects_path_escapes_and_handles_non_git_resume() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        let server = Server::new(dir.path().to_path_buf());
+        let mut session = initialized(&server, "2025-06-18");
+
+        let (msg, err) = call(
+            &server,
+            &mut session,
+            "trace_checkpoint",
+            json!({
+                "action": "save",
+                "goal": "Bad path",
+                "next_step": {"file": "../../etc/passwd", "instruction": "nope"}
+            }),
+        );
+        assert!(err);
+        assert!(msg.as_str().unwrap().contains("outside the project root"));
+
+        let (res, err) = call(
+            &server,
+            &mut session,
+            "trace_checkpoint",
+            json!({"action": "resume"}),
+        );
+        assert!(!err, "{res}");
+        assert_eq!(res["has_active_checkpoint"], false);
+        assert_eq!(res["git_available"], false);
+
+        // Completing when no checkpoint is active returns a clean error.
+        let (msg, err) = call(
+            &server,
+            &mut session,
+            "trace_checkpoint",
+            json!({"action": "complete"}),
+        );
+        assert!(err);
+        assert!(msg
+            .as_str()
+            .unwrap()
+            .contains("no active checkpoint to complete"));
+    }
+
+    #[test]
+    fn checkpoint_resume_without_checkpoint_reports_dirty_git_and_synthesizes_summary() {
+        let (dir, server) = project(&[("src/lib.rs", "pub fn base() {}\n")]);
+        init_git(dir.path());
+        let mut session = initialized(&server, "2025-06-18");
+
+        // Uncommitted edit with no checkpoint yet.
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn base() {}\npub fn wip() {}\n",
+        )
+        .unwrap();
+        let (res, err) = call(
+            &server,
+            &mut session,
+            "trace_checkpoint",
+            json!({"action": "resume"}),
+        );
+        assert!(!err, "{res}");
+        assert_eq!(res["has_active_checkpoint"], false);
+        assert_eq!(res["uncheckpointed_dirty_files"][0]["path"], "src/lib.rs");
+        assert!(res["diff_summary"].as_str().unwrap().contains("src/lib.rs"));
+
+        // Save and complete without explicit summary -> synthesized summary lands in history.
+        let (_, err) = call(
+            &server,
+            &mut session,
+            "trace_checkpoint",
+            json!({
+                "action": "save",
+                "task_id": "finish-wip",
+                "goal": "Finish WIP helper",
+                "accomplished": [{"step": "Implemented wip()", "files": ["src/lib.rs"]}],
+                "vouch_status": "vouched"
+            }),
+        );
+        assert!(!err);
+        let (done, err) = call(
+            &server,
+            &mut session,
+            "trace_checkpoint",
+            json!({"action": "complete"}),
+        );
+        assert!(!err, "{done}");
+        assert!(done["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Finish WIP helper"));
+        assert!(done["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Implemented wip()"));
+    }
+
+    #[test]
+    fn checkpoint_resume_evaluates_dirty_violations_loads_adrs_and_recovers_corrupt() {
+        let mut big_file = String::new();
+        for i in 1..=35 {
+            big_file.push_str(&format!("pub fn f{i}() {{}}\n"));
+        }
+        let (dir, server) = project(&[
+            ("src/controllers/orders.rs", &big_file),
+            (
+                ".architectural-rules.json",
+                r#"{"rules":[{"id":"no-db","target_path":"src/controllers/**","forbidden_imports":["crate::db"],"severity":"deny","message":"Use services"}]}"#,
+            ),
+        ]);
+        init_git(dir.path());
+        let mut session = initialized(&server, "2025-06-18");
+
+        // Record a relevant ADR.
+        let (_, err) = call(
+            &server,
+            &mut session,
+            "record_decision",
+            json!({
+                "title": "Orders controller uses service layer",
+                "decision": "Controllers must call services instead of crate::db",
+                "tags": ["orders", "architecture"]
+            }),
+        );
+        assert!(!err);
+
+        // Save checkpoint targeting line 33 of orders.rs.
+        let (_, err) = call(
+            &server,
+            &mut session,
+            "trace_checkpoint",
+            json!({
+                "action": "save",
+                "task_id": "orders-service",
+                "goal": "Refactor orders controller to service layer",
+                "next_step": {"file": "src/controllers/orders.rs", "instruction": "Update f33", "line_hint": 33}
+            }),
+        );
+        assert!(!err);
+
+        // Simulate 429 lockout after introducing a rule violation in orders.rs and switching branch.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(
+            dir.path().join("src/controllers/orders.rs"),
+            format!("use crate::db::pool;\n{big_file}"),
+        )
+        .unwrap();
+        let out = std::process::Command::new("git")
+            .args(["checkout", "-b", "alt-branch"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+
+        let (resumed, err) = call(
+            &server,
+            &mut session,
+            "trace_checkpoint",
+            json!({"action": "resume"}),
+        );
+        assert!(!err, "{resumed}");
+        assert_eq!(resumed["dirty_plan_allowed"], false, "{resumed}");
+        assert_eq!(
+            resumed["dirty_violations"][0]["rule_id"], "no-db",
+            "{resumed}"
+        );
+        assert_eq!(resumed["decisions_context"][0]["id"], "0001", "{resumed}");
+        assert_eq!(
+            resumed["git_drift"]["current_branch"], "alt-branch",
+            "{resumed}"
+        );
+        // Line-hint prioritization ensures f33 is included even though there are >25 symbols.
+        let syms = resumed["code_context"]["src/controllers/orders.rs"]["symbols"]
+            .as_array()
+            .unwrap();
+        assert_eq!(syms.len(), 25);
+        assert!(
+            syms.iter().any(|s| s["name"] == "f33"),
+            "f33 near line_hint=33 should be prioritized: {syms:?}"
+        );
+
+        // Corrupt checkpoint.json -> resume quarantines it cleanly instead of failing.
+        std::fs::write(dir.path().join(".trace/checkpoint.json"), "{broken").unwrap();
+        let (recovered, err) = call(
+            &server,
+            &mut session,
+            "trace_checkpoint",
+            json!({"action": "resume"}),
+        );
+        assert!(!err, "{recovered}");
+        assert_eq!(recovered["has_active_checkpoint"], false);
+        assert!(recovered["recovered_corrupt_checkpoint"].is_string());
     }
 }
