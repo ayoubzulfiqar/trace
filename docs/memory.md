@@ -92,9 +92,9 @@ Useful before editing an unfamiliar file, and when a change looks arbitrary — 
 Agents record sessions reliably when you ask for it once, in the project's agent instructions:
 
 ```markdown
-- At the start of a session, call `get_recent_history` before planning.
-- At the end, call `record_session` with a summary and each file you changed and why.
-- If the session continues after a context reset, reuse the same `session_id`.
+- At the start of every session before editing files, call `trace_checkpoint` (`action: "resume"`) and `get_recent_history` to recover any active checkpoint, uncommitted edits, and prior session context.
+- Call `trace_checkpoint` (`action: "save"`) incrementally after every file edit or test run rather than waiting until the end of a task.
+- Once the goal is finished and verified, call `trace_checkpoint` (`action: "complete"`) to archive the milestone into permanent history and clear `.trace/checkpoint.json` (or `record_session` for standalone work).
 ```
 
 Then keep doing what you were doing. You will notice it working when a new session opens with "last time this was left half-done" instead of "what would you like me to do?".
@@ -103,7 +103,8 @@ Then keep doing what you were doing. You will notice it working when a new sessi
 
 | It is… | Put it in | Because |
 |---|---|---|
-| What happened in this session, and what is unfinished | **Session memory** | It is temporary context, valuable for days |
+| What happened in a completed session, and what was left open | **Session memory** | It is durable log context in `trace.db` |
+| In-flight task state, dead ends, and next step across rate limits | **Execution checkpoint** | It stays volatile in `.trace/checkpoint.json` until `complete` |
 | A choice with reasons that will outlive the work | **[Decision record](decisions.md)** | It is durable, and belongs in the repository |
 | A constraint that must never be broken | **[Architectural rule](rules.md)** | It should be enforced, not remembered |
 
