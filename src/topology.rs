@@ -1026,9 +1026,16 @@ pub fn scan_topology(root: &Path) -> Result<TopologyScanStats, String> {
     Ok(stats)
 }
 
-/// Return an error when `[topology] enabled` is not turned on.
+/// Return an error when `[topology] enabled` is not turned on or when running
+/// in shared-graph connected mode (snapshots do not include `.trace/topology.sqlite`).
 pub fn require_enabled(root: &Path) -> Result<(), String> {
     let cfg = TraceConfig::load(root)?;
+    if cfg.shared_graph.enabled {
+        return Err(
+            "topology tools require a local daemon with .trace/topology.sqlite and are not available in shared-graph connected mode; run `trace disconnect` to revert to local mode"
+                .to_string(),
+        );
+    }
     if !cfg.topology.enabled {
         return Err(
             "cross-repo topology is disabled; set `[topology] enabled = true` in .trace/config.toml and run `trace topology init && trace topology scan`"

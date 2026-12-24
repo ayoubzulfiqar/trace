@@ -84,5 +84,20 @@ fn second_instance_connects_to_published_snapshot_and_answers_task_context_witho
     assert!(syms.contains(&"charge_card"), "symbols: {syms:?}");
     assert!(syms.contains(&"submit_order"), "symbols: {syms:?}");
 
+    // Topology tools explicitly report that they require a local daemon in connected mode.
+    for (tool, args) in [
+        ("list_projects", json!({})),
+        ("find_cross_repo_callers", json!({ "symbol": "charge_card" })),
+        ("get_cross_repo_impact", json!({ "symbol": "charge_card" })),
+    ] {
+        let (msg, tool_err) = call_tool(&server, &mut session, tool, args);
+        assert!(tool_err, "{tool} should error in connected mode: {msg}");
+        let text = msg.as_str().unwrap_or("");
+        assert!(
+            text.contains("local daemon") && text.contains("connected mode"),
+            "{tool} gave unclear message: {text}"
+        );
+    }
+
     shared_graph::disconnect(consumer.path()).unwrap();
 }
