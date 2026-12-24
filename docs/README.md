@@ -11,7 +11,7 @@ New here? Read [Getting started](USAGE.md). It takes about ten minutes.
 | Install trace and connect my agent | [Getting started](USAGE.md) |
 | Understand what trace indexes and how it stays current | [How it works](concepts.md) |
 | Set up Claude Code, Cursor, Codex, VS Code, and others | [Connecting agents](agents.md) |
-| Know what each of the 20 tools does and returns | [Tool reference](tools.md) |
+| Know what each of the 35 tools does and returns | [Tool reference](tools.md) |
 | Look up a command, flag, or exit code | [CLI reference](cli.md) |
 | Stop code from breaking my architecture | [Architectural rules](rules.md) |
 | Record why we made a decision | [Decision records](decisions.md) |
@@ -35,6 +35,13 @@ New here? Read [Getting started](USAGE.md). It takes about ten minutes.
 | [Use cases and recipes](workflows.md) | Onboarding, refactors, reviews, CI, git hooks, monorepos |
 | [Configuration](configuration.md) | Environment variables, ignore files, state locations, tuning |
 | [Troubleshooting](troubleshooting.md) | Symptoms, causes and fixes |
+| [Cross-repo topology](topology.md) | Multi-repo `.trace/topology.sqlite` and manifest-based edges |
+| [Adding a language](adding-a-language.md) | Plugin registry, Tree-sitter grammar, and SCIP wiring |
+| [Shared team graph](shared-graph.md) | Experimental read-only snapshot publish/connect mode |
+| [Active guardrails](guardrails.md) | Pre-edit gate, duplicate/rename checks, and drift detection |
+| [Infrastructure awareness](infra.md) | Dockerfile, K8s, Terraform, CI/CD, and OpenAPI/GraphQL graph |
+| [Risk & coverage signals](risk.md) | Heuristic test coverage, churn, risk scoring, and branch diff |
+| [Benchmarking](benchmarking.md) | `trace bench` and `scripts/bench_discovery.sh --new-signals` |
 
 ## Copy-paste examples
 

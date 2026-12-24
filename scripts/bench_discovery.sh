@@ -6,7 +6,19 @@
 #
 # Usage:
 #   ./scripts/bench_discovery.sh
+#   ./scripts/bench_discovery.sh --new-signals
 set -euo pipefail
+
+NEW_SIGNALS=0
+for arg in "$@"; do
+  case "$arg" in
+    --new-signals) NEW_SIGNALS=1 ;;
+    *)
+      echo "Unknown argument: $arg (expected optional --new-signals)" >&2
+      exit 2
+      ;;
+  esac
+done
 
 export PATH="$HOME/.cargo/bin:$PATH"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -22,7 +34,7 @@ fi
 FIXTURE="$(mktemp -d)"
 trap 'rm -rf "$FIXTURE"' EXIT
 
-python3 - "$TRACE_BIN" "$FIXTURE" <<'PY'
+python3 - "$TRACE_BIN" "$FIXTURE" "$NEW_SIGNALS" <<'PY'
 import json
 import os
 import subprocess
@@ -31,6 +43,7 @@ from pathlib import Path
 
 trace_bin = sys.argv[1]
 fixture = Path(sys.argv[2])
+new_signals = sys.argv[3] == "1"
 
 def write(rel: str, content: str):
     p = fixture / rel
@@ -517,6 +530,9 @@ print(f"Fixture: 6 packages, {len(file_lines)} files, {total_loc} LOC, {len(task
 print(f"{'Task':<28} {'Recall':>6} {'MCP(ctx)':>9} {'MCP(ind)':>9} {'Agt(ctx)':>9} {'Agt(ind)':>9}")
 print("-" * 77)
 
+if new_signals:
+    write(".trace/config.toml", "[retrieval]\nhybrid = true\n")
+
 tot_hits = 0
 tot_gt = 0
 tot_mcp_ctx = 0
@@ -524,6 +540,7 @@ tot_mcp_ind = 0
 tot_agt_ctx = 0
 tot_agt_ind = 0
 missed_details = []
+signal_rows = []
 
 for label, desc, sym, tfile, gt in tasks:
     # 1. With get_task_context
@@ -533,10 +550,30 @@ for label, desc, sym, tfile, gt in tasks:
     ctx_req_tok = est_tokens(json.dumps(ctx_calls[0][1]))
 
     returned_syms = {}
+    sig_bm25 = []
+    sig_graph = []
+    sig_sem = []
+    sig_learned = []
     for entry in ctx_res.get("entries", []):
         s = entry.get("symbol", "")
         short = s.split("::")[-1].split(".")[-1]
         returned_syms.setdefault(short, (entry["file"], entry["line_range"][0], entry["line_range"][1]))
+        if new_signals and isinstance(entry.get("retrieval_signals"), dict):
+            rs = entry["retrieval_signals"]
+            sig_bm25.append(float(rs.get("bm25", 0.0)))
+            sig_graph.append(float(rs.get("graph", 0.0)))
+            sig_sem.append(float(rs.get("semantic", 0.0)))
+            sig_learned.append(float(rs.get("learned", 0.0)))
+    if new_signals and sig_graph:
+        n = len(sig_graph)
+        signal_rows.append((
+            label,
+            sum(sig_bm25) / n,
+            sum(sig_graph) / n,
+            sum(sig_sem) / n,
+            sum(sig_learned) / n,
+            n,
+        ))
 
     hits = 0
     read_tok_ctx = 0
@@ -610,4 +647,14 @@ if missed_details:
         print(f"  - {label}: {', '.join(missed)}")
 else:
     print("\nRecall gaps: none")
+
+if new_signals:
+    print("\nRetrieval signals breakdown (mean per entry, [retrieval] hybrid = true):")
+    if signal_rows:
+        print(f"{'Task':<28} {'n':>3} {'bm25':>7} {'graph':>7} {'sem':>7} {'learn':>7}")
+        print("-" * 64)
+        for label, bm25, graph, sem, learned, n in signal_rows:
+            print(f"{label:<28} {n:>3} {bm25:>7.3f} {graph:>7.3f} {sem:>7.3f} {learned:>7.3f}")
+    else:
+        print("  (no retrieval_signals returned; confirm [retrieval] hybrid = true)")
 PY

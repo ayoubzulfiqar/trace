@@ -6,6 +6,24 @@ All notable changes to trace are documented here. The format follows [Keep a Cha
 
 ### Added
 
+- **Proactive context engine — Phase 1 (hybrid retrieval):**
+  - Added `[retrieval]` (`hybrid`, `embeddings`, `learned_ranking`), `[guardrails]` (`pre_edit_gate`, `duplicate_detection`), `[infra]` (`enabled`), `[risk]` (`enabled`), and `[telemetry]` (`enabled`) flags in `.trace/config.toml` (all default to `false`).
+  - Upgraded `.trace/trace.db` idempotently to schema v5 (`PRAGMA user_version = 5`), adding `bm25` (FTS5 `porter unicode61`), `symbol_embeddings`, `symbol_usefulness`, `symbol_test_coverage`, `file_churn`, and `trace_telemetry`.
+  - Added `src/retrieval.rs` with RRF blending BM25, graph score, optional offline 256-dim dense-vector similarity (`local-subword-v1`, cached under `.trace/models/`), and bounded co-access usefulness boost (capped at `0.05`).
+  - Added CLI commands `trace bm25 reindex`, `trace embeddings build`, and `trace usefulness reset`, additive `retrieval_signals` on `get_task_context` entries when `hybrid = true`, and `tests/retrieval.rs`.
+- **Proactive context engine — Phase 2 (active guardrails):**
+  - Added `src/guardrails.rs`, MCP tools `check_edit_safe`, `check_duplication`, `check_rename`, and `check_architecture_drift`, and MCP resource `trace://guardrails/status` (persisted to `.trace/guardrail_status.json`, writing to `stderr` on `block`).
+  - Added `docs/guardrails.md` and `tests/guardrails.rs`.
+- **Proactive context engine — Phase 3 (infrastructure & config awareness):**
+  - Added `src/infra.rs` parsing `Dockerfile`, Kubernetes YAML, Terraform `provisions` edges, CI/CD pipelines (`.github/workflows/*.yml`, `.gitlab-ci.yml`, `Jenkinsfile`), and OpenAPI/GraphQL schemas with `exposes`, `mounts`, `depends_on`, `provisions`, and `routes_to` edges.
+  - Added MCP tools `list_infra`, `get_infra_impact`, and `find_service_endpoint` (gated behind `[infra] enabled = true`), keyword-gated infra node inclusion in `get_task_context`, `docs/infra.md`, and `tests/infra.rs`.
+- **Proactive context engine — Phase 4 (risk scoring & branch diff):**
+  - Added `src/risk.rs` with convention-based `symbol_test_coverage`, 90-day local git `file_churn`, cyclomatic complexity proxy, SCIP-weighted coupling, `assess_change_risk`, offline `compare_branches(base, head)`, and additive `risk_summary` on `get_task_context` when `[risk] enabled = true`.
+  - Added `docs/risk.md` and `tests/risk.rs`.
+- **Proactive context engine — Phase 5 (developer experience):**
+  - Added `src/dx.rs`, built-in `trace bench [--fixture <path>] [--json]`, `trace audit-config [--root <dir>] [--json]`, MCP tools `audit_config` and `analyze_perf(slowest?)`, and opt-in local rolling `trace_telemetry` (last 10,000 entries, `[telemetry] enabled = false`).
+  - Added `scripts/bench_discovery.sh --new-signals` to report `retrieval_signals` breakdowns when `[retrieval] hybrid = true`, `docs/benchmarking.md`, and `tests/dx.rs`.
+
 - **Phase 1 — `get_task_context` orchestration tool & feature-flag config:**
   - Added `.trace/config.toml` loader (`src/config.rs`) with `[topology]`, `[scip]`, and `[shared_graph]` flags defaulting to `false`.
   - Added MCP tool `get_task_context(task_description, scope?, max_tokens?)` with lexical candidate extraction, graph expansion, composite scoring (match, centrality, git recency, `.architectural-rules.json` proximity), and token-budget truncation.

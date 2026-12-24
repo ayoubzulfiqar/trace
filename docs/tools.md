@@ -1,6 +1,6 @@
 # Tool reference
 
-The 24 tools trace exposes over MCP (plus built-in MCP resources and prompts): what each one is for, what you pass it, and what comes back. Your agent calls these; you rarely do.
+The 35 tools trace exposes over MCP (plus 6 built-in MCP resources and prompts): what each one is for, what you pass it, and what comes back. Your agent calls these; you rarely do.
 
 [Documentation index](README.md) · [Getting started](USAGE.md) · [How it works](concepts.md) · [CLI reference](cli.md)
 
@@ -12,10 +12,13 @@ Every tool returns JSON. Paths are relative to the project root (absolute paths 
 |---|---|
 | [1. Code structure](#1-code-structure) | `get_symbol_outline`, `find_symbol`, `find_callers`, `find_callees`, `get_imports`, `find_importers`, `list_routes`, `find_impact`, `find_cycles`, `get_repo_overview`, `get_task_context` |
 | [6. Cross-repo topology](#6-cross-repo-topology) | `list_projects`, `find_cross_repo_callers`, `get_cross_repo_impact` |
-| [2. Guardrails](#2-guardrails) | `eval_plan`, `list_rules` |
+| [2. Guardrails](#2-guardrails) | `eval_plan`, `list_rules`, `check_edit_safe`, `check_duplication`, `check_rename`, `check_architecture_drift` |
 | [3. Decisions](#3-decisions) | `search_decisions`, `record_decision` |
 | [4. Session memory & checkpoints](#4-session-memory) | `trace_checkpoint`, `record_session`, `get_recent_history`, `get_file_history` |
 | [5. Index control](#5-index-control) | `scan_incremental`, `scan_repo` |
+| [7. Infrastructure & config awareness](#7-infrastructure--config-awareness) | `list_infra`, `get_infra_impact`, `find_service_endpoint` |
+| [8. Risk & branch diff](#8-risk--branch-diff) | `assess_change_risk`, `compare_branches` |
+| [9. Developer experience & telemetry](#9-developer-experience--telemetry) | `audit_config`, `analyze_perf` |
 
 [6. Choosing the right tool](#6-choosing-the-right-tool) · [7. Errors](#7-errors)
 
@@ -242,6 +245,13 @@ Returns:
 
 Pair with the built-in MCP prompt `explain_task_context`.
 
+**Additive opt-in fields on `get_task_context`:**
+
+- `entries[].resolution_tier` (optional): `"scip_resolved"`, `"tree_sitter"`, or `"manifest_only"` for entries derived from graph edges.
+- `entries[].retrieval_signals` (when `[retrieval] hybrid = true`): `{ "bm25": number, "graph": number, "semantic": number, "learned": number }`.
+- `risk_summary` (when `[risk] enabled = true`): `{ "level": "low|medium|high|critical", "factors": { "blast_radius", "complexity", "churn_90d", "test_coverage", "coupling" }, "recommendations": string[] }` derived from the top-ranked symbol.
+- When `[infra] enabled = true` and `task_description` mentions infrastructure/service keywords (e.g. `deployment`, `endpoint`, `route`, `docker`, `kubernetes`, `terraform`, `pipeline`), matching infra nodes are included in `entries`.
+
 ### Simulation vs. measured
 
 `scripts/bench_discovery.sh` reports two figures across a 6-package, 16-file (2,739 LOC), 20-task fixture (with `MAX_PER_FILE_BUCKET_HEADROOM = 6`):
@@ -344,6 +354,106 @@ The rules themselves.
 **Use it when** an agent starts work in an unfamiliar directory, or after `eval_plan` blocks something and the agent needs the full rule to find a legal alternative.
 
 Writing rules: [Architectural rules](rules.md).
+
+### `check_edit_safe`
+
+Synchronously evaluate a file (optionally with proposed full file content) against architectural rules using the same rule engine as `trace check`, and persist the latest verdict to `trace://guardrails/status` (`.trace/guardrail_status.json`).
+
+| Argument | Type | Default | Meaning |
+|---|---|---|---|
+| `file` **(required)** | string | — | Repository-relative file path |
+| `proposed_change` | string | — | Optional proposed full file content |
+
+Returns `{ verdict: "allow" | "warn" | "block", violations: [...], file, timestamp }`. When `verdict` is `"block"`, a clear message is also written to `stderr`.
+
+### `check_duplication`
+
+Find existing symbols with the same name (case-insensitive) or high structural signature similarity. Requires `[guardrails] duplicate_detection = true`.
+
+| Argument | Type | Default | Meaning |
+|---|---|---|---|
+| `symbol_name` **(required)** | string | — | Symbol name to check for duplicates |
+| `file` | string | — | Optional file path to compare signatures against |
+
+### `check_rename`
+
+Return all definitions, callers, and field references (with `resolution_tier`) affected by renaming `old_name`, plus collisions if `new_name` already exists.
+
+| Argument | Type | Default | Meaning |
+|---|---|---|---|
+| `old_name` **(required)** | string | — | Existing symbol name |
+| `new_name` | string | — | Proposed replacement name (checked for collisions) |
+
+### `check_architecture_drift`
+
+Group current architectural rule violations by file and report violations introduced vs. removed over the last `days` of git history (returns `trend: "unavailable"` on non-git repos).
+
+| Argument | Type | Default | Meaning |
+|---|---|---|---|
+| `days` | integer | `30` (`1..=365`) | Lookback window in days |
+
+See [Active guardrails](guardrails.md).
+
+## 7. Infrastructure & config awareness
+
+Requires `[infra] enabled = true` in `.trace/config.toml`. See [docs/infra.md](infra.md).
+
+### `list_infra`
+
+No arguments. Lists all parsed `ContainerImage`, `ContainerConfig`, `K8sResource`, `Pipeline`, `Endpoint`, and `Schema` nodes and edges (`exposes`, `mounts`, `depends_on`, `provisions`, `routes_to`).
+
+### `get_infra_impact`
+
+| Argument | Type | Default | Meaning |
+|---|---|---|---|
+| `file` **(required)** | string | — | Source or infrastructure file path |
+
+Returns infrastructure nodes (`Deployment`, `Service`, `ContainerConfig`, `Endpoint`) affected by changing `file`.
+
+### `find_service_endpoint`
+
+| Argument | Type | Default | Meaning |
+|---|---|---|---|
+| `path` **(required)** | string | — | HTTP route path or fragment (e.g. `/users/{id}`) |
+
+Returns the exposing service name, endpoint, handler file, and line.
+
+## 8. Risk & branch diff
+
+Requires `[risk] enabled = true` in `.trace/config.toml`. See [docs/risk.md](risk.md).
+
+### `assess_change_risk`
+
+| Argument | Type | Default | Meaning |
+|---|---|---|---|
+| `symbol_or_file` **(required)** | string | — | Symbol name or repository file path |
+
+Returns `{ level: "low" | "medium" | "high" | "critical", factors: { blast_radius, complexity, churn_90d, test_coverage, coupling }, recommendations: string[] }`. Compiler-verified `scip_resolved` edges weigh more heavily in `coupling`.
+
+### `compare_branches`
+
+Offline symbol-level diff between two git branches using `git merge-base`, annotating modified symbols with blast radius and risk level.
+
+| Argument | Type | Default | Meaning |
+|---|---|---|---|
+| `base` **(required)** | string | — | Base git branch or ref (e.g. `main`) |
+| `head` **(required)** | string | — | Head git branch or ref (e.g. `feature/auth`) |
+
+Returns added, modified, and removed symbols grouped by file.
+
+## 9. Developer experience & telemetry
+
+### `audit_config`
+
+No arguments. Scans `CLAUDE.md`, `AGENTS.md`, `.cursorrules`, `.cursor/rules/`, `.aider.conf.yml`, and `opencode.json` for dead file paths, oversized configs (`> 500` lines), unknown MCP tool names, and duplicate instructions. Returns `{ file, issue, severity, suggestion }[]`. CLI equivalent: `trace audit-config`.
+
+### `analyze_perf`
+
+Reads local rolling telemetry from `trace_telemetry` (last 10,000 entries in `.trace/trace.db`; never phones home). Requires `[telemetry] enabled = true`.
+
+| Argument | Type | Default | Meaning |
+|---|---|---|---|
+| `slowest` | integer | — (`1..=100`) | When set, returns the N slowest recent queries instead of per-tool `p50`/`p95`/`max`/`count`/`error_rate` |
 
 ## 3. Decisions
 
@@ -537,8 +647,8 @@ Re-parse every file, ignoring the cache. Takes no arguments; returns the same sh
 
 ### MCP Resources & Prompts
 
-- **Resources (`resources/list`, `resources/read`):** `trace://checkpoint`, `trace://rules`, `trace://routes`, `trace://overview`, `trace://decisions`
-- **Prompts (`prompts/list`, `prompts/get`):** `resume-handoff`, `plan-change`, `architecture-audit`
+- **Resources (`resources/list`, `resources/read`):** `trace://checkpoint`, `trace://rules`, `trace://routes`, `trace://overview`, `trace://decisions`, `trace://guardrails/status`
+- **Prompts (`prompts/list`, `prompts/get`):** `resume-handoff`, `plan-change`, `architecture-audit`, `explain_task_context`
 
 ## 7. Errors
 

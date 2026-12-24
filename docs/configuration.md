@@ -91,17 +91,19 @@ Note that `.gitignore` still wins for anything git ignores — un-ignore it ther
 
 | File | Contents | Safe to delete |
 |---|---|---|
-| `trace.db` | Per-project index cache, `scip_edges` (schema v4), sessions, touched files, events | Yes — costs a re-index, loses history |
+| `trace.db` | Per-project index cache, `scip_edges`, `bm25` FTS5, `symbol_embeddings`, `symbol_usefulness`, `symbol_test_coverage`, `file_churn`, `trace_telemetry` (schema v5), sessions, touched files, events | Yes — costs a re-index, loses history |
 | `trace.db-wal`, `trace.db-shm` | SQLite write-ahead log | Yes, when trace is not running |
 | `topology.sqlite` | Cross-repo topology index (opt-in via `[topology] enabled = true`) | Yes — rebuild anytime with `trace topology scan` |
 | `topology.json` | Registered projects for cross-repo topology | Commit if shared by the team |
-| `config.toml` | Optional feature flags (`[topology]`, `[scip]`, `[shared_graph]`) | Optional (all flags default to `false`) |
+| `config.toml` | Optional feature flags (`[topology]`, `[scip]`, `[shared_graph]`, `[retrieval]`, `[guardrails]`, `[infra]`, `[risk]`, `[telemetry]`) | Optional (all flags default to `false`) |
+| `guardrail_status.json` | Latest pre-edit / watcher architectural rule verdict (`trace://guardrails/status`) | Yes |
+| `models/` | Local embedding backend cache metadata (when `[retrieval] embeddings = true`) | Yes — rebuilt by `trace embeddings build` |
 | `adr.lock` | Serialises decision numbering | Yes |
 | `.gitignore` | Written by trace so the directory is never committed | Keep |
 
 ### Feature flags (`.trace/config.toml`)
 
-All new modes default to disabled:
+All optional capabilities default to `false` and run strictly locally (no cloud calls, no API keys, no remote telemetry):
 
 ```toml
 [topology]
@@ -123,15 +125,55 @@ enabled = false
 # location = "/mnt/team-graphs/my-repo"
 # max_staleness_secs = 3600
 # auth_token = "shared-secret"
+
+[retrieval]
+# FTS5 BM25 + graph (+ optional semantic/learned) RRF fusion in `get_task_context`.
+# Offline: uses built-in SQLite FTS5 only when `embeddings = false`.
+hybrid = false
+# Local 256-dim dense-vector similarity (`local-subword-v1`, zero network access,
+# metadata cached under `.trace/models/`). Run `trace embeddings build` to precompute.
+embeddings = false
+# Bounded co-access usefulness boost (capped at 0.05) from `symbol_usefulness`.
+# Reset anytime with `trace usefulness reset`.
+learned_ranking = false
+
+[guardrails]
+# Evaluate edited files against architectural rules inside the daemon watcher
+# and persist verdicts to `trace://guardrails/status`.
+pre_edit_gate = false
+# Enable `check_duplication` / `check_rename` structural similarity checks.
+duplicate_detection = false
+
+[infra]
+# Index Dockerfile, Kubernetes YAML, Terraform links, CI pipelines, and
+# OpenAPI/GraphQL schemas (local lightweight parsers, no external services).
+enabled = false
+
+[risk]
+# Enable heuristic test-coverage associations, 90-day local git churn,
+# `assess_change_risk`, `compare_branches`, and `risk_summary` in `get_task_context`.
+enabled = false
+
+[telemetry]
+# Record rolling per-tool MCP latency, token size, and error stats (last 10,000 rows)
+# inside local `.trace/trace.db` only. Never phones home.
+enabled = false
 ```
 
-### Migration note: `trace.db` vs `topology.sqlite`
+### Offline behavior of embeddings
 
-Existing single-repo installations keep using `.trace/trace.db` (upgraded idempotently in place to schema version 4, which adds the `scip_edges` table). Cross-repo topology uses a **separate** database file at `.trace/topology.sqlite` so multi-repo scans never mix into or overwrite any project's session history, checkpoints, or decisions.
+When `[retrieval] embeddings = true`, `trace` currently ships a deterministic offline 256-dimension dense-vector encoder (`local-subword-v1`) rather than bundling `candle`/`fastembed-rs` and ONNX model weights. This guarantees zero-network builds, fast single-binary startup, and deterministic results fully offline after running `trace embeddings build` (cached under `.trace/models/`). If `[retrieval] embeddings = false`, `get_task_context` skips the semantic signal entirely and uses BM25 + graph (plus optional learned usefulness).
 
+### Migration guide
+
+All feature flags above default to **`false`**. Existing installations continue to work without creating `.trace/config.toml` or changing any MCP client configuration.
+
+- Existing single-repo `.trace/trace.db` databases are upgraded **idempotently in place** to **schema version 5** (`PRAGMA user_version = 5`), adding `bm25` (FTS5), `symbol_embeddings`, `symbol_usefulness`, `symbol_test_coverage`, `file_churn`, and `trace_telemetry` alongside `scip_edges` (v4). None of the existing tables or rows are modified or dropped.
+- Cross-repo topology remains in a **separate** file at `.trace/topology.sqlite` so multi-repo scans never mix into or overwrite any project's session history, checkpoints, or decisions.
 - **Back up single-repo state:** copy `.trace/trace.db` (while `trace` is stopped, or via `sqlite3 .trace/trace.db ".backup backup.db"`).
 - **Reset only topology:** `rm -f .trace/topology.sqlite .trace/topology.sqlite-wal .trace/topology.sqlite-shm && trace topology scan`.
 - **Reset single-repo index cache without losing history:** `trace scan --reset`.
+- **Disable any new capability:** set its flag back to `false` (or remove the section) in `.trace/config.toml`. Existing tools keep their original signatures and default responses.
 
 **In your home directory** — `$TRACE_HOME`, default `~/.trace/`:
 
