@@ -203,6 +203,21 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Manage the SQLite FTS5 BM25 retrieval index
+    Bm25 {
+        #[command(subcommand)]
+        action: Bm25Action,
+    },
+    /// Manage local offline symbol embeddings (.trace/models/)
+    Embeddings {
+        #[command(subcommand)]
+        action: EmbeddingsAction,
+    },
+    /// Manage learned symbol usefulness counters
+    Usefulness {
+        #[command(subcommand)]
+        action: UsefulnessAction,
+    },
     /// Print a shell completion script (bash, zsh, fish, elvish, powershell)
     Completions {
         /// Target shell
@@ -313,6 +328,45 @@ enum ScipAction {
         /// Source language (typescript or python)
         #[arg(long)]
         lang: String,
+        /// Project root (default: discovered from the current directory)
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum Bm25Action {
+    /// Rebuild the FTS5 BM25 table from the current structural index
+    Reindex {
+        /// Project root (default: discovered from the current directory)
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum EmbeddingsAction {
+    /// Precompute local offline dense embeddings into symbol_embeddings
+    Build {
+        /// Project root (default: discovered from the current directory)
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum UsefulnessAction {
+    /// Clear all recorded co-access usefulness counters
+    Reset {
         /// Project root (default: discovered from the current directory)
         #[arg(long)]
         root: Option<PathBuf>,
@@ -495,6 +549,21 @@ fn run(cli: Cli) -> Result<ExitCode> {
             json,
         } => return connect_cmd(resolve_root(root)?, location, max_staleness_secs, token, json),
         Commands::Disconnect { root, json } => return disconnect_cmd(resolve_root(root)?, json),
+        Commands::Bm25 { action } => match action {
+            Bm25Action::Reindex { root, json } => {
+                return bm25_reindex_cmd(resolve_root(root)?, json)
+            }
+        },
+        Commands::Embeddings { action } => match action {
+            EmbeddingsAction::Build { root, json } => {
+                return embeddings_build_cmd(resolve_root(root)?, json)
+            }
+        },
+        Commands::Usefulness { action } => match action {
+            UsefulnessAction::Reset { root, json } => {
+                return usefulness_reset_cmd(resolve_root(root)?, json)
+            }
+        },
         Commands::Completions { shell } => {
             clap_complete::generate(shell, &mut Cli::command(), "trace", &mut std::io::stdout());
         }
@@ -1191,6 +1260,49 @@ fn disconnect_cmd(root: PathBuf, as_json: bool) -> Result<ExitCode> {
         );
     } else {
         println!("Disconnected from shared graph snapshot; reverted to local-only mode.");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn bm25_reindex_cmd(root: PathBuf, as_json: bool) -> Result<ExitCode> {
+    let (graph, _) = trace::scan::scan_repo(&root);
+    let count = trace::retrieval::reindex_bm25(&root, &graph).map_err(anyhow::Error::msg)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&json!({ "indexed_symbols": count }))?);
+    } else {
+        println!("BM25 FTS5 index rebuilt: {count} symbol(s).");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn embeddings_build_cmd(root: PathBuf, as_json: bool) -> Result<ExitCode> {
+    let (graph, _) = trace::scan::scan_repo(&root);
+    let (count, meta_path) =
+        trace::retrieval::build_embeddings(&root, &graph).map_err(anyhow::Error::msg)?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "embedded_symbols": count,
+                "model": trace::retrieval::LOCAL_EMBEDDING_MODEL,
+                "cache_metadata": meta_path,
+            }))?
+        );
+    } else {
+        println!(
+            "Local embeddings built ({}): {count} symbol(s) cached at {meta_path}.",
+            trace::retrieval::LOCAL_EMBEDDING_MODEL
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn usefulness_reset_cmd(root: PathBuf, as_json: bool) -> Result<ExitCode> {
+    let deleted = trace::retrieval::reset_usefulness(&root).map_err(anyhow::Error::msg)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&json!({ "deleted": deleted }))?);
+    } else {
+        println!("Cleared {deleted} usefulness record(s).");
     }
     Ok(ExitCode::SUCCESS)
 }

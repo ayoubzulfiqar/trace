@@ -22,7 +22,7 @@ use std::time::Duration;
 const INDEX_CHUNK: usize = 1024;
 
 /// Schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i32 = 4;
+pub const SCHEMA_VERSION: i32 = 5;
 
 /// Version 1: the original schema (kept verbatim so old databases upgrade).
 const SCHEMA_V1: &str = r#"
@@ -117,6 +117,61 @@ CREATE TABLE IF NOT EXISTS scip_edges (
 CREATE INDEX IF NOT EXISTS idx_scip_edges_callee ON scip_edges(callee);
 CREATE INDEX IF NOT EXISTS idx_scip_edges_caller ON scip_edges(caller);
 CREATE INDEX IF NOT EXISTS idx_scip_edges_lang ON scip_edges(language);
+"#;
+
+/// Version 5: hybrid retrieval (FTS5 BM25, local embeddings, usefulness),
+/// risk signals (test coverage, git churn), and local telemetry.
+const SCHEMA_V5: &str = r#"
+CREATE VIRTUAL TABLE IF NOT EXISTS bm25 USING fts5(
+    rel_path,
+    symbol_name,
+    qualified_name,
+    doc_text,
+    tokenize = 'porter unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS symbol_embeddings (
+    rel_path       TEXT NOT NULL,
+    symbol_name    TEXT NOT NULL,
+    qualified_name TEXT NOT NULL,
+    line           INTEGER NOT NULL,
+    model          TEXT NOT NULL,
+    dim            INTEGER NOT NULL,
+    vector         BLOB NOT NULL,
+    PRIMARY KEY (rel_path, qualified_name, line)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS symbol_usefulness (
+    symbol_key     TEXT PRIMARY KEY,
+    returned_count INTEGER NOT NULL DEFAULT 0,
+    queried_count  INTEGER NOT NULL DEFAULT 0,
+    last_used_ms   INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS symbol_test_coverage (
+    symbol_name TEXT NOT NULL,
+    test_file   TEXT NOT NULL,
+    line        INTEGER NOT NULL,
+    PRIMARY KEY (symbol_name, test_file)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS file_churn (
+    rel_path   TEXT PRIMARY KEY,
+    commits_90d INTEGER NOT NULL DEFAULT 0,
+    updated_ms INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS trace_telemetry (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp_ms       INTEGER NOT NULL,
+    tool               TEXT NOT NULL,
+    args_hash          TEXT NOT NULL,
+    latency_ms         INTEGER NOT NULL,
+    result_size_tokens INTEGER NOT NULL,
+    error              INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_trace_telemetry_tool ON trace_telemetry(tool, timestamp_ms);
 "#;
 
 /// Does this error mean the file on disk is not a usable database?
@@ -288,6 +343,9 @@ impl TraceStore {
         }
         if version < 4 {
             tx.execute_batch(SCHEMA_V4)?;
+        }
+        if version < 5 {
+            tx.execute_batch(SCHEMA_V5)?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()

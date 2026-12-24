@@ -19,6 +19,60 @@ pub struct TraceConfig {
     pub scip: ScipConfig,
     #[serde(default)]
     pub shared_graph: SharedGraphConfig,
+    #[serde(default)]
+    pub retrieval: RetrievalConfig,
+    #[serde(default)]
+    pub guardrails: GuardrailsConfig,
+    #[serde(default)]
+    pub infra: InfraConfig,
+    #[serde(default)]
+    pub risk: RiskConfig,
+    #[serde(default)]
+    pub telemetry: TelemetryConfig,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RetrievalConfig {
+    /// Enable BM25 + graph (+ optional semantic/learned) RRF retrieval in `get_task_context`.
+    #[serde(default)]
+    pub hybrid: bool,
+    /// Enable local dense-vector semantic similarity cached under `.trace/models/`.
+    #[serde(default)]
+    pub embeddings: bool,
+    /// Enable bounded co-access usefulness boost from `symbol_usefulness`.
+    #[serde(default)]
+    pub learned_ranking: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GuardrailsConfig {
+    /// Evaluate edited files against architectural rules inside the daemon watcher.
+    #[serde(default)]
+    pub pre_edit_gate: bool,
+    /// Enable duplicate/structural-similarity detection tools.
+    #[serde(default)]
+    pub duplicate_detection: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InfraConfig {
+    /// Index Dockerfile, Kubernetes YAML, Terraform links, CI pipelines, and API schemas.
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RiskConfig {
+    /// Enable test coverage heuristics, 90-day git churn, risk scoring, and branch diffing.
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TelemetryConfig {
+    /// Record local per-tool MCP latency/size/error stats in `.trace/trace.db` (never phones home).
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -113,6 +167,14 @@ mod tests {
         assert!(!cfg.topology.enabled);
         assert!(!cfg.scip.enabled);
         assert!(!cfg.shared_graph.enabled);
+        assert!(!cfg.retrieval.hybrid);
+        assert!(!cfg.retrieval.embeddings);
+        assert!(!cfg.retrieval.learned_ranking);
+        assert!(!cfg.guardrails.pre_edit_gate);
+        assert!(!cfg.guardrails.duplicate_detection);
+        assert!(!cfg.infra.enabled);
+        assert!(!cfg.risk.enabled);
+        assert!(!cfg.telemetry.enabled);
         assert_eq!(cfg.shared_graph.max_staleness_secs, 3600);
     }
 

@@ -301,12 +301,21 @@ impl Server {
             )
         };
         if !changes.is_empty() {
-            if let Err(e) = lock(&self.store).save_index_changes(
+            let mut store = lock(&self.store);
+            if let Err(e) = store.save_index_changes(
                 &changes.upserts,
                 &changes.touched,
                 &changes.removed,
             ) {
                 eprintln!("trace: failed to persist index changes: {e}");
+            }
+            if crate::config::TraceConfig::load(&self.root).is_ok_and(|c| c.retrieval.hybrid) {
+                let _ = crate::retrieval::sync_bm25_delta(
+                    &mut store,
+                    &self.root,
+                    &changes.upserts,
+                    &changes.removed,
+                );
             }
         }
         // Reclaim the file after a rebuild or a project that shrank a lot;
@@ -1321,6 +1330,11 @@ fn tool_outline(s: &Server, _: &Session, a: &Args) -> ToolResult {
 
 fn tool_find_symbol(s: &Server, _: &Session, a: &Args) -> ToolResult {
     let query = a.str("query")?.unwrap_or("").trim();
+    if !query.is_empty()
+        && crate::config::TraceConfig::load(&s.root).is_ok_and(|c| c.retrieval.learned_ranking)
+    {
+        crate::retrieval::record_queried_symbol(&s.root, query);
+    }
     let kind = a.kind("kind")?;
     let path_prefix = a.opt_str("path_prefix")?.map(crate::model::normalize_rel);
     if query.is_empty() && kind.is_none() && path_prefix.is_none() {
@@ -1346,6 +1360,9 @@ fn tool_find_symbol(s: &Server, _: &Session, a: &Args) -> ToolResult {
 
 fn tool_find_callers(s: &Server, _: &Session, a: &Args) -> ToolResult {
     let symbol = a.required_str("symbol")?.trim();
+    if crate::config::TraceConfig::load(&s.root).is_ok_and(|c| c.retrieval.learned_ranking) {
+        crate::retrieval::record_queried_symbol(&s.root, symbol);
+    }
     let limit = a.limit("limit", 50, 500)?;
     let graph = s.graph()?;
     let mut callers = graph.find_callers(symbol);
@@ -1403,6 +1420,9 @@ fn tool_find_callers(s: &Server, _: &Session, a: &Args) -> ToolResult {
 
 fn tool_find_callees(s: &Server, _: &Session, a: &Args) -> ToolResult {
     let symbol = a.required_str("symbol")?.trim();
+    if crate::config::TraceConfig::load(&s.root).is_ok_and(|c| c.retrieval.learned_ranking) {
+        crate::retrieval::record_queried_symbol(&s.root, symbol);
+    }
     let limit = a.limit("limit", 100, 500)?;
     let file = a
         .opt_str("file")?
@@ -1609,6 +1629,9 @@ fn tool_list_projects(s: &Server, _: &Session, _: &Args) -> ToolResult {
 fn tool_find_cross_repo_callers(s: &Server, _: &Session, a: &Args) -> ToolResult {
     crate::topology::require_enabled(&s.root)?;
     let symbol = a.required_str("symbol")?.trim();
+    if crate::config::TraceConfig::load(&s.root).is_ok_and(|c| c.retrieval.learned_ranking) {
+        crate::retrieval::record_queried_symbol(&s.root, symbol);
+    }
     let project = a.opt_str("project")?;
     let store = crate::topology::TopologyStore::open_for_root(&s.root)?;
     let (definitions, callers) = store.find_cross_repo_callers(symbol, project)?;
@@ -1623,6 +1646,9 @@ fn tool_find_cross_repo_callers(s: &Server, _: &Session, a: &Args) -> ToolResult
 fn tool_get_cross_repo_impact(s: &Server, _: &Session, a: &Args) -> ToolResult {
     crate::topology::require_enabled(&s.root)?;
     let symbol = a.required_str("symbol")?.trim();
+    if crate::config::TraceConfig::load(&s.root).is_ok_and(|c| c.retrieval.learned_ranking) {
+        crate::retrieval::record_queried_symbol(&s.root, symbol);
+    }
     let store = crate::topology::TopologyStore::open_for_root(&s.root)?;
     let report = store.get_cross_repo_impact(symbol)?;
     serde_json::to_value(report).map_err(|e| e.to_string())

@@ -42,6 +42,9 @@ pub struct ContextEntry {
     /// `scip_resolved`, or `manifest_only`). Omitted for pure definitions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution_tier: Option<String>,
+    /// Optional hybrid retrieval signal breakdown (present only when `[retrieval] hybrid = true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retrieval_signals: Option<crate::retrieval::RetrievalSignals>,
 }
 
 /// Compact response payload for `get_task_context`.
@@ -366,6 +369,29 @@ pub fn build_task_context(
     };
 
     let candidates = extract_candidates(task_description);
+    let trace_cfg = crate::config::TraceConfig::load(root).unwrap_or_default();
+    let hybrid_on = trace_cfg.retrieval.hybrid;
+    let embeddings_on = hybrid_on && trace_cfg.retrieval.embeddings;
+    let learned_on = hybrid_on && trace_cfg.retrieval.learned_ranking;
+    let bm25_hits = if hybrid_on {
+        crate::retrieval::query_bm25(root, task_description, 24)
+    } else {
+        HashMap::new()
+    };
+    let semantic_hits = if embeddings_on {
+        crate::retrieval::query_embeddings(root, task_description, 16)
+    } else {
+        Vec::new()
+    };
+    let semantic_map: HashMap<(String, String), f64> = semantic_hits
+        .iter()
+        .map(|(f, q, _, s)| ((f.clone(), q.clone()), *s))
+        .collect();
+    let usefulness_boosts = if learned_on {
+        crate::retrieval::load_usefulness_boosts(root)
+    } else {
+        HashMap::new()
+    };
     let recency = git_recency_map(root);
     let newest_ts = recency.values().copied().max().unwrap_or(0);
     let oldest_ts = recency.values().copied().min().unwrap_or(newest_ts);
@@ -734,6 +760,58 @@ pub fn build_task_context(
         }
     }
 
+    // 4c. Hybrid retrieval expansion (BM25 + optional local semantic embeddings).
+    if hybrid_on {
+        for (rel, qname) in bm25_hits.keys().take(12) {
+            if let Some(indexed) = graph.file(rel) {
+                if let Some(sym) = indexed
+                    .facts
+                    .symbols
+                    .iter()
+                    .find(|s| s.qualified_name() == *qname)
+                {
+                    let sdeg = *symbol_in_degree.get(&sym.name).unwrap_or(&0)
+                        + *symbol_out_degree.get(qname).unwrap_or(&0);
+                    upsert(
+                        rel,
+                        qname,
+                        sym.line,
+                        sym.end_line,
+                        sym.kind.as_str(),
+                        "matched via BM25 FTS5 index".to_string(),
+                        SourceBucket::PartialMatch,
+                        sdeg,
+                        None,
+                    );
+                }
+            }
+        }
+        for (rel, qname, line, sim) in &semantic_hits {
+            if let Some(indexed) = graph.file(rel) {
+                if let Some(sym) = indexed
+                    .facts
+                    .symbols
+                    .iter()
+                    .find(|s| s.qualified_name() == *qname && s.line == *line)
+                {
+                    let sdeg = *symbol_in_degree.get(&sym.name).unwrap_or(&0)
+                        + *symbol_out_degree.get(qname).unwrap_or(&0);
+                    upsert(
+                        rel,
+                        qname,
+                        sym.line,
+                        sym.end_line,
+                        sym.kind.as_str(),
+                        format!("semantic similarity ({sim:.2})"),
+                        SourceBucket::PartialMatch,
+                        sdeg,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
     // 5. Fallback: when lexical extraction yields nothing (e.g. generic task),
     //    surface top-degree symbols in scope so the agent still gets a starting map.
     drop(upsert);
@@ -812,12 +890,49 @@ pub fn build_task_context(
                 reasons.push("covered by architectural rule".into());
             }
 
-            let composite = (rec.match_score * 0.78
+            let graph_signal = (rec.match_score * 0.78
                 + centrality * 0.10
                 + recency_score * 0.05
                 + rule_score * 0.07)
                 .clamp(0.0, 1.0);
+            let bm25_sig = if hybrid_on {
+                bm25_hits
+                    .get(&(rec.file.clone(), rec.symbol.clone()))
+                    .copied()
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let sem_sig = if embeddings_on {
+                semantic_map
+                    .get(&(rec.file.clone(), rec.symbol.clone()))
+                    .copied()
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let learned_sig = if learned_on {
+                usefulness_boosts
+                    .get(&rec.symbol)
+                    .or_else(|| usefulness_boosts.get(simple))
+                    .copied()
+                    .unwrap_or(0.0)
+                    .min(crate::retrieval::MAX_LEARNED_BOOST)
+            } else {
+                0.0
+            };
+            // RRF-style additive blend keeping graph evidence dominant and
+            // capping learned usefulness boost at MAX_LEARNED_BOOST (0.05).
+            let composite = (graph_signal
+                + if hybrid_on { bm25_sig * 0.08 + sem_sig * 0.12 + learned_sig } else { 0.0 })
+                .clamp(0.0, 1.0);
             let rounded = (composite * 100.0).round() / 100.0;
+            let retrieval_signals = hybrid_on.then_some(crate::retrieval::RetrievalSignals {
+                bm25: (bm25_sig * 1000.0).round() / 1000.0,
+                graph: (graph_signal * 1000.0).round() / 1000.0,
+                semantic: (sem_sig * 1000.0).round() / 1000.0,
+                learned: (learned_sig * 1000.0).round() / 1000.0,
+            });
 
             (
                 rec.bucket,
@@ -829,6 +944,7 @@ pub fn build_task_context(
                     rationale: reasons.join("; "),
                     relevance_score: rounded,
                     resolution_tier: rec.resolution_tier,
+                    retrieval_signals,
                 },
             )
         })
@@ -957,6 +1073,10 @@ pub fn build_task_context(
             payload.entries.len(),
             kept_files.len(),
         );
+    }
+    if learned_on && !payload.entries.is_empty() {
+        let syms: Vec<String> = payload.entries.iter().map(|e| e.symbol.clone()).collect();
+        crate::retrieval::record_returned_symbols(root, &syms);
     }
 
     payload
