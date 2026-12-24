@@ -27,6 +27,7 @@ pub mod config;
 pub mod daemon;
 pub mod guardrails;
 pub mod humanize;
+pub mod infra;
 pub mod invariant;
 pub mod lang_plugin;
 pub mod mcp;

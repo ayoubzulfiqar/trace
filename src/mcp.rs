@@ -777,6 +777,33 @@ static TOOLS: &[ToolSpec] = &[
         handler: tool_check_architecture_drift,
     },
     ToolSpec {
+        name: "list_infra",
+        title: "List infrastructure nodes",
+        description: "List Dockerfile, Kubernetes, Terraform, CI/CD pipeline, OpenAPI, and GraphQL nodes and edges. Requires `[infra] enabled = true`.",
+        read_only: true,
+        idempotent: true,
+        schema: schema_empty,
+        handler: tool_list_infra,
+    },
+    ToolSpec {
+        name: "get_infra_impact",
+        title: "Infrastructure impact",
+        description: "Return infrastructure nodes (Deployment, Service, ContainerConfig, Endpoint) affected by changing a file. Requires `[infra] enabled = true`.",
+        read_only: true,
+        idempotent: true,
+        schema: schema_get_infra_impact,
+        handler: tool_get_infra_impact,
+    },
+    ToolSpec {
+        name: "find_service_endpoint",
+        title: "Find service endpoint",
+        description: "Find which service, endpoint, handler file, and line expose a given HTTP path. Requires `[infra] enabled = true`.",
+        read_only: true,
+        idempotent: true,
+        schema: schema_find_service_endpoint,
+        handler: tool_find_service_endpoint,
+    },
+    ToolSpec {
         name: "eval_plan",
         title: "Evaluate change plan",
         description: "Check files you intend to create or modify against the project's architectural rules (.architectural-rules.json/.yaml or trace.toml). Pass paths, or {path, content} objects to check proposed content. Returns violations and whether the plan is allowed.",
@@ -1171,6 +1198,26 @@ fn schema_check_architecture_drift() -> Value {
         "properties": {
             "days": { "type": "integer", "minimum": 1, "maximum": 365, "default": 30, "description": "Lookback window in days" },
         },
+    })
+}
+
+fn schema_get_infra_impact() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "file": path_prop("Source or infra file"),
+        },
+        "required": ["file"],
+    })
+}
+
+fn schema_find_service_endpoint() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "path": { "type": "string", "description": "HTTP route path or fragment (e.g. /users/{id})" },
+        },
+        "required": ["path"],
     })
 }
 
@@ -1773,6 +1820,28 @@ fn tool_check_architecture_drift(s: &Server, _: &Session, a: &Args) -> ToolResul
     let days = a.limit("days", 30, 365)? as u64;
     let report = crate::guardrails::check_architecture_drift(&s.root, days);
     serde_json::to_value(report).map_err(|e| e.to_string())
+}
+
+fn tool_list_infra(s: &Server, _: &Session, _: &Args) -> ToolResult {
+    crate::infra::require_enabled(&s.root)?;
+    let graph = s.graph()?;
+    let ig = crate::infra::scan_infra(&s.root, &graph);
+    serde_json::to_value(ig).map_err(|e| e.to_string())
+}
+
+fn tool_get_infra_impact(s: &Server, _: &Session, a: &Args) -> ToolResult {
+    crate::infra::require_enabled(&s.root)?;
+    let file = a.required_str("file")?;
+    let graph = s.graph()?;
+    let ig = crate::infra::get_infra_impact(&s.root, &graph, file);
+    serde_json::to_value(ig).map_err(|e| e.to_string())
+}
+
+fn tool_find_service_endpoint(s: &Server, _: &Session, a: &Args) -> ToolResult {
+    crate::infra::require_enabled(&s.root)?;
+    let path = a.required_str("path")?;
+    let graph = s.graph()?;
+    Ok(crate::infra::find_service_endpoint(&s.root, &graph, path))
 }
 
 fn list_resources() -> Vec<Value> {

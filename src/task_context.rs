@@ -812,6 +812,25 @@ pub fn build_task_context(
         }
     }
 
+    // 4d. When [infra] enabled = true and task mentions service/infra terms,
+    //     include matching infrastructure nodes.
+    if trace_cfg.infra.enabled && crate::infra::mentions_infra(task_description) {
+        let ig = crate::infra::scan_infra(root, graph);
+        for node in ig.nodes.into_iter().take(6) {
+            upsert(
+                &node.file,
+                &node.name,
+                node.line,
+                node.line,
+                &node.node_type,
+                format!("infra node ({})", node.node_type),
+                SourceBucket::Importer,
+                1,
+                None,
+            );
+        }
+    }
+
     // 5. Fallback: when lexical extraction yields nothing (e.g. generic task),
     //    surface top-degree symbols in scope so the agent still gets a starting map.
     drop(upsert);
