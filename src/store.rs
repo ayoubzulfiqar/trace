@@ -22,7 +22,7 @@ use std::time::Duration;
 const INDEX_CHUNK: usize = 1024;
 
 /// Schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i32 = 3;
+pub const SCHEMA_VERSION: i32 = 4;
 
 /// Version 1: the original schema (kept verbatim so old databases upgrade).
 const SCHEMA_V1: &str = r#"
@@ -97,6 +97,26 @@ CREATE TABLE IF NOT EXISTS checkpoint_history (
 );
 
 CREATE INDEX IF NOT EXISTS idx_checkpoint_history_completed ON checkpoint_history(completed_at);
+"#;
+
+/// Version 4: compiler-verified SCIP edges with `resolution_tier`.
+const SCHEMA_V4: &str = r#"
+CREATE TABLE IF NOT EXISTS scip_edges (
+    from_file       TEXT NOT NULL,
+    caller          TEXT NOT NULL,
+    callee          TEXT NOT NULL,
+    qualifier       TEXT,
+    line            INTEGER NOT NULL,
+    target_symbol   TEXT NOT NULL,
+    target_file     TEXT,
+    language        TEXT NOT NULL,
+    resolution_tier TEXT NOT NULL DEFAULT 'scip_resolved',
+    PRIMARY KEY (from_file, caller, callee, line, target_symbol)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_scip_edges_callee ON scip_edges(callee);
+CREATE INDEX IF NOT EXISTS idx_scip_edges_caller ON scip_edges(caller);
+CREATE INDEX IF NOT EXISTS idx_scip_edges_lang ON scip_edges(language);
 "#;
 
 /// Does this error mean the file on disk is not a usable database?
@@ -176,6 +196,20 @@ pub struct CheckpointStats {
     pub total_dead_ends: usize,
 }
 
+/// One compiler-verified edge persisted in `scip_edges`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ScipEdgeRecord {
+    pub from_file: String,
+    pub caller: String,
+    pub callee: String,
+    pub qualifier: Option<String>,
+    pub line: usize,
+    pub target_symbol: String,
+    pub target_file: Option<String>,
+    pub language: String,
+    pub resolution_tier: String,
+}
+
 impl TraceStore {
     /// Open (or create) the SQLite database at `path`, migrating it to the
     /// current schema.
@@ -251,6 +285,9 @@ impl TraceStore {
         }
         if version < 3 {
             tx.execute_batch(SCHEMA_V3)?;
+        }
+        if version < 4 {
+            tx.execute_batch(SCHEMA_V4)?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()
@@ -713,6 +750,63 @@ impl TraceStore {
             },
         )
     }
+
+    // ── Phase 3: SCIP edges ───────────────────────────────────────────
+
+    /// Atomically replace all SCIP edges for a given language.
+    pub fn replace_scip_edges(
+        &mut self,
+        language: &str,
+        edges: &[ScipEdgeRecord],
+    ) -> SqlResult<usize> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM scip_edges WHERE language = ?1", params![language])?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO scip_edges
+                 (from_file, caller, callee, qualifier, line, target_symbol, target_file, language, resolution_tier)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?;
+            for e in edges {
+                stmt.execute(params![
+                    &e.from_file,
+                    &e.caller,
+                    &e.callee,
+                    &e.qualifier,
+                    e.line as i64,
+                    &e.target_symbol,
+                    &e.target_file,
+                    &e.language,
+                    &e.resolution_tier,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(edges.len())
+    }
+
+    /// Load all persisted SCIP edges.
+    pub fn load_scip_edges(&self) -> SqlResult<Vec<ScipEdgeRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT from_file, caller, callee, qualifier, line, target_symbol, target_file, language, resolution_tier
+             FROM scip_edges
+             ORDER BY from_file, line, callee",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(ScipEdgeRecord {
+                from_file: row.get(0)?,
+                caller: row.get(1)?,
+                callee: row.get(2)?,
+                qualifier: row.get(3)?,
+                line: row.get::<_, i64>(4)? as usize,
+                target_symbol: row.get(5)?,
+                target_file: row.get(6)?,
+                language: row.get(7)?,
+                resolution_tier: row.get(8)?,
+            })
+        })?;
+        rows.collect()
+    }
 }
 
 #[cfg(test)]
@@ -1086,5 +1180,31 @@ mod tests {
         assert_eq!(stats.completed_tasks, 1);
         assert_eq!(stats.total_handoffs, 2);
         assert_eq!(stats.total_dead_ends, 1);
+    }
+
+    #[test]
+    fn scip_edges_persist_and_replace_per_language() {
+        let mut store = TraceStore::open_in_memory().unwrap();
+        let edges = vec![ScipEdgeRecord {
+            from_file: "src/app.ts".into(),
+            caller: "main".into(),
+            callee: "format".into(),
+            qualifier: Some("Formatter".into()),
+            line: 12,
+            target_symbol: "scip-typescript npm app 1.0 `format.ts`/Formatter#format(number).".into(),
+            target_file: Some("src/format.ts".into()),
+            language: "typescript".into(),
+            resolution_tier: "scip_resolved".into(),
+        }];
+        let saved = store.replace_scip_edges("typescript", &edges).unwrap();
+        assert_eq!(saved, 1);
+        let loaded = store.load_scip_edges().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].resolution_tier, "scip_resolved");
+        assert_eq!(loaded[0].target_file.as_deref(), Some("src/format.ts"));
+
+        // Re-ingesting replaces edges for that language without duplicates.
+        store.replace_scip_edges("typescript", &edges).unwrap();
+        assert_eq!(store.load_scip_edges().unwrap().len(), 1);
     }
 }

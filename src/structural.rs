@@ -257,6 +257,39 @@ pub struct Route {
     pub line: usize,
 }
 
+/// How a reference/call edge was resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolutionTier {
+    /// Heuristic AST edge extracted by Tree-sitter (default).
+    #[default]
+    TreeSitter,
+    /// Compiler-verified edge ingested from a SCIP index.
+    ScipResolved,
+    /// Edge inferred only from project manifest metadata.
+    ManifestOnly,
+}
+
+impl ResolutionTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ResolutionTier::TreeSitter => "tree_sitter",
+            ResolutionTier::ScipResolved => "scip_resolved",
+            ResolutionTier::ManifestOnly => "manifest_only",
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        matches!(self, ResolutionTier::TreeSitter)
+    }
+}
+
+impl std::fmt::Display for ResolutionTier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// A call edge: `caller` in `from_file` calls `callee`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct CallEdge {
@@ -271,6 +304,9 @@ pub struct CallEdge {
     pub qualifier: Option<String>,
     #[serde(default)]
     pub line: usize,
+    /// Confidence tier for how this edge was resolved.
+    #[serde(default, skip_serializing_if = "ResolutionTier::is_default")]
+    pub resolution_tier: ResolutionTier,
 }
 
 /// Caller name used for code that runs outside any function.
@@ -780,6 +816,7 @@ impl<'a> Extractor<'a> {
                 .map(|q| strip_turbofish(&compact_expr(q)))
                 .filter(|q| !q.is_empty()),
             line: node.start_position().row + 1,
+            resolution_tier: ResolutionTier::TreeSitter,
         });
     }
 

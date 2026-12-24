@@ -31,6 +31,7 @@ pub mod mcp;
 pub mod model;
 pub mod root;
 pub mod scan;
+pub mod scip_ingest;
 pub mod service;
 pub mod setup;
 pub mod store;

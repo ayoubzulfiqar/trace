@@ -287,6 +287,11 @@ impl Server {
         }
         let stats = changes.stats.clone();
         changes.apply(&mut write(&self.graph));
+        if crate::config::TraceConfig::load(&self.root).is_ok_and(|c| c.scip.enabled) {
+            if let Ok(scip_edges) = lock(&self.store).load_scip_edges() {
+                crate::scip_ingest::merge_scip_edges_into_graph(&mut write(&self.graph), &scip_edges);
+            }
+        }
         state.last_refresh = Some(Instant::now());
         self.ready.store(true, Ordering::SeqCst);
         Ok(Some(stats))
@@ -1317,9 +1322,15 @@ fn tool_find_callers(s: &Server, _: &Session, a: &Args) -> ToolResult {
         CallMatch::Name => 1,
         CallMatch::Possible => 2,
     };
+    let tier_rank = |t: crate::structural::ResolutionTier| match t {
+        crate::structural::ResolutionTier::ScipResolved => 0,
+        crate::structural::ResolutionTier::TreeSitter => 1,
+        crate::structural::ResolutionTier::ManifestOnly => 2,
+    };
     callers.sort_by(|(ea, ma), (eb, mb)| {
-        rank(*ma)
-            .cmp(&rank(*mb))
+        tier_rank(ea.resolution_tier)
+            .cmp(&tier_rank(eb.resolution_tier))
+            .then_with(|| rank(*ma).cmp(&rank(*mb)))
             .then_with(|| ea.from_file.cmp(&eb.from_file))
             .then_with(|| ea.line.cmp(&eb.line))
     });
@@ -1334,8 +1345,13 @@ fn tool_find_callers(s: &Server, _: &Session, a: &Args) -> ToolResult {
         .iter()
         .take(limit)
         .map(|(e, m)| {
-            let mut v =
-                json!({ "caller": e.caller, "file": e.from_file, "line": e.line, "confidence": m });
+            let mut v = json!({
+                "caller": e.caller,
+                "file": e.from_file,
+                "line": e.line,
+                "confidence": m,
+                "resolution_tier": e.resolution_tier.as_str(),
+            });
             if let Some(q) = &e.qualifier {
                 v["via"] = json!(q);
             }
@@ -1373,7 +1389,13 @@ fn tool_find_callees(s: &Server, _: &Session, a: &Args) -> ToolResult {
         .iter()
         .take(limit)
         .map(|e| {
-            let mut v = json!({ "callee": e.callee, "caller": e.caller, "file": e.from_file, "line": e.line });
+            let mut v = json!({
+                "callee": e.callee,
+                "caller": e.caller,
+                "file": e.from_file,
+                "line": e.line,
+                "resolution_tier": e.resolution_tier.as_str(),
+            });
             if let Some(q) = &e.qualifier {
                 v["via"] = json!(q);
             }

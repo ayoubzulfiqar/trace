@@ -157,6 +157,11 @@ enum Commands {
         #[command(subcommand)]
         action: TopologyAction,
     },
+    /// SCIP compiler-verified index ingestion (pilot: TypeScript and Python)
+    Scip {
+        #[command(subcommand)]
+        action: ScipAction,
+    },
     /// Print a shell completion script (bash, zsh, fish, elvish, powershell)
     Completions {
         /// Target shell
@@ -250,6 +255,24 @@ enum TopologyAction {
     /// Index all registered projects into .trace/topology.sqlite
     Scan {
         /// Workspace root (default: discovered from the current directory)
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ScipAction {
+    /// Ingest a .scip protobuf index file (pilot: typescript, python)
+    Ingest {
+        /// Path to the .scip index file
+        path: PathBuf,
+        /// Source language (typescript or python)
+        #[arg(long)]
+        lang: String,
+        /// Project root (default: discovered from the current directory)
         #[arg(long)]
         root: Option<PathBuf>,
         /// Machine-readable output
@@ -408,6 +431,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
             TopologyAction::Scan { root, json } => {
                 return topology_scan(resolve_root(root)?, json)
             }
+        },
+        Commands::Scip { action } => match action {
+            ScipAction::Ingest {
+                path,
+                lang,
+                root,
+                json,
+            } => return scip_ingest_cmd(resolve_root(root)?, path, lang, json),
         },
         Commands::Completions { shell } => {
             clap_complete::generate(shell, &mut Cli::command(), "trace", &mut std::io::stdout());
@@ -1008,6 +1039,24 @@ fn topology_scan(root: PathBuf, as_json: bool) -> Result<ExitCode> {
             stats.call_edges_total,
             stats.dependency_edges
         );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn scip_ingest_cmd(root: PathBuf, path: PathBuf, lang: String, as_json: bool) -> Result<ExitCode> {
+    let resolved = trace::scip_ingest::resolve_scip_path(&root, &path);
+    let report = trace::scip_ingest::ingest_scip_file(&root, &resolved, &lang)
+        .map_err(anyhow::Error::msg)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "SCIP ingest complete ({}): {} document(s), {} definition(s), {} edge(s) stored with resolution_tier=scip_resolved",
+            report.language, report.documents_seen, report.definitions_seen, report.edges_ingested
+        );
+        if !trace::config::TraceConfig::load(&root).is_ok_and(|c| c.scip.enabled) {
+            println!("Note: set `[scip] enabled = true` in .trace/config.toml to merge SCIP edges into queries.");
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

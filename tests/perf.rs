@@ -50,6 +50,7 @@ fn synthetic_graph() -> StructuralGraph {
                 callee: format!("callee_{}", c % 1_500),
                 qualifier: (c % 5 == 0).then(|| format!("Type{}", c % 7)),
                 line: c + 1,
+                resolution_tier: Default::default(),
             });
         }
         graph.merge_file(&rel, facts);

@@ -1,0 +1,596 @@
+//! Phase 3: SCIP ingestion using the official `scip` Rust crate.
+//!
+//! - Decodes `.scip` binary indexes through `scip::types::Index` + `protobuf`
+//!   (no custom protobuf parser).
+//! - Provides a thin per-language indexer registry that shells out to external
+//!   SCIP indexers (`scip-typescript`, `scip-python`, `scip-java`, `rust-analyzer`,
+//!   etc.) and skips languages cleanly with a reason when an indexer is missing
+//!   (following the skip-with-reason pattern).
+//! - Pilot CLI ingestion targets **TypeScript** and **Python** only; other
+//!   languages retain their existing Tree-sitter edges with
+//!   `resolution_tier = "tree_sitter"`.
+
+use crate::config::TraceConfig;
+use crate::model::normalize_rel;
+use crate::store::{ScipEdgeRecord, TraceStore};
+use crate::structural::{CallEdge, ResolutionTier, StructuralGraph, MODULE_SCOPE};
+use protobuf::Message;
+use scip::types::{Index, SymbolRole};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Languages currently enabled for the SCIP ingestion pilot.
+pub const PILOT_LANGUAGES: &[&str] = &["typescript", "python"];
+
+/// Definition of one external SCIP indexer in the thin registry.
+#[derive(Debug, Clone)]
+pub struct IndexerSpec {
+    pub lang: &'static str,
+    pub default_binary: &'static str,
+    pub default_args: &'static [&'static str],
+    pub pilot_enabled: bool,
+}
+
+/// Per-language SCIP indexer registry.
+///
+/// The registry maps language names to external CLI indexers installed on the
+/// user's machine. Missing binaries are reported as skipped rather than fatal.
+pub const INDEXER_REGISTRY: &[IndexerSpec] = &[
+    IndexerSpec {
+        lang: "typescript",
+        default_binary: "scip-typescript",
+        default_args: &["index"],
+        pilot_enabled: true,
+    },
+    IndexerSpec {
+        lang: "python",
+        default_binary: "scip-python",
+        default_args: &["index", "."],
+        pilot_enabled: true,
+    },
+    IndexerSpec {
+        lang: "rust",
+        default_binary: "rust-analyzer",
+        default_args: &["scip", "."],
+        pilot_enabled: false,
+    },
+    IndexerSpec {
+        lang: "java",
+        default_binary: "scip-java",
+        default_args: &["index"],
+        pilot_enabled: false,
+    },
+    IndexerSpec {
+        lang: "go",
+        default_binary: "scip-go",
+        default_args: &[],
+        pilot_enabled: false,
+    },
+    IndexerSpec {
+        lang: "ruby",
+        default_binary: "scip-ruby",
+        default_args: &[],
+        pilot_enabled: false,
+    },
+];
+
+/// Normalize language aliases (`ts`/`tsx` -> `typescript`, `py` -> `python`).
+pub fn canonical_lang(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ts" | "tsx" | "typescript" => "typescript".to_string(),
+        "py" | "python" => "python".to_string(),
+        "rs" | "rust" => "rust".to_string(),
+        "js" | "javascript" => "javascript".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Look up an indexer spec by language name or alias.
+pub fn lookup_indexer(lang: &str) -> Option<&'static IndexerSpec> {
+    let canon = canonical_lang(lang);
+    INDEXER_REGISTRY.iter().find(|s| s.lang == canon)
+}
+
+/// Status of probing/running one language's SCIP indexer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum IndexerOutcome {
+    Ingested {
+        lang: String,
+        command: String,
+        edges: usize,
+    },
+    Skipped {
+        lang: String,
+        command: String,
+        reason: String,
+    },
+}
+
+/// Resolve the command string for a language (config override or registry default).
+pub fn resolve_indexer_command(cfg: &TraceConfig, lang: &str) -> Option<String> {
+    let canon = canonical_lang(lang);
+    if let Some(custom) = cfg.scip.indexer_command.get(&canon) {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    lookup_indexer(&canon).map(|spec| {
+        if spec.default_args.is_empty() {
+            spec.default_binary.to_string()
+        } else {
+            format!("{} {}", spec.default_binary, spec.default_args.join(" "))
+        }
+    })
+}
+
+/// Check whether an executable exists on `PATH` (or as a direct path).
+pub fn binary_exists(bin: &str) -> bool {
+    let candidate = Path::new(bin);
+    if candidate.components().count() > 1 {
+        return candidate.is_file();
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let full = dir.join(bin);
+        if full.is_file() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["exe", "cmd", "bat"] {
+                if dir.join(format!("{bin}.{ext}")).is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Probe and optionally execute registered SCIP indexers for detected languages,
+/// skipping any language whose indexer is missing or outside the pilot without
+/// failing the overall scan.
+pub fn run_available_indexers(root: &Path, languages: &[String]) -> Vec<IndexerOutcome> {
+    let cfg = TraceConfig::load(root).unwrap_or_default();
+    let mut outcomes = Vec::new();
+    for raw_lang in languages {
+        let lang = canonical_lang(raw_lang);
+        let Some(cmd_line) = resolve_indexer_command(&cfg, &lang) else {
+            outcomes.push(IndexerOutcome::Skipped {
+                lang: lang.clone(),
+                command: String::new(),
+                reason: "no SCIP indexer registered for this language; keeping tree_sitter edges"
+                    .to_string(),
+            });
+            continue;
+        };
+        if !cfg.scip.enabled {
+            outcomes.push(IndexerOutcome::Skipped {
+                lang,
+                command: cmd_line,
+                reason: "SCIP disabled in .trace/config.toml ([scip] enabled = false)".to_string(),
+            });
+            continue;
+        }
+        if !PILOT_LANGUAGES.contains(&lang.as_str())
+            && !cfg.scip.indexer_command.contains_key(&lang)
+        {
+            outcomes.push(IndexerOutcome::Skipped {
+                lang,
+                command: cmd_line,
+                reason: "language outside SCIP pilot (typescript, python); keeping tree_sitter edges"
+                    .to_string(),
+            });
+            continue;
+        }
+        let mut parts = cmd_line.split_whitespace();
+        let Some(bin) = parts.next() else {
+            outcomes.push(IndexerOutcome::Skipped {
+                lang,
+                command: cmd_line,
+                reason: "empty indexer command".to_string(),
+            });
+            continue;
+        };
+        if !binary_exists(bin) {
+            let reason = format!("indexer '{bin}' not found in PATH; keeping tree_sitter edges");
+            outcomes.push(IndexerOutcome::Skipped {
+                lang,
+                command: cmd_line,
+                reason,
+            });
+            continue;
+        }
+        let args: Vec<&str> = parts.collect();
+        let status = Command::new(bin).args(&args).current_dir(root).status();
+        match status {
+            Ok(s) if s.success() => {
+                let candidate = root.join("index.scip");
+                if candidate.is_file() {
+                    match ingest_scip_file(root, &candidate, &lang) {
+                        Ok(report) => outcomes.push(IndexerOutcome::Ingested {
+                            lang,
+                            command: cmd_line,
+                            edges: report.edges_ingested,
+                        }),
+                        Err(e) => outcomes.push(IndexerOutcome::Skipped {
+                            lang,
+                            command: cmd_line,
+                            reason: format!("failed to ingest index.scip: {e}"),
+                        }),
+                    }
+                } else {
+                    outcomes.push(IndexerOutcome::Skipped {
+                        lang,
+                        command: cmd_line,
+                        reason: "indexer exited 0 but did not produce index.scip".to_string(),
+                    });
+                }
+            }
+            Ok(s) => outcomes.push(IndexerOutcome::Skipped {
+                lang,
+                command: cmd_line,
+                reason: format!("indexer exited with status {s}; keeping tree_sitter edges"),
+            }),
+            Err(e) => {
+                let reason = format!("failed to launch indexer '{bin}': {e}");
+                outcomes.push(IndexerOutcome::Skipped {
+                    lang,
+                    command: cmd_line,
+                    reason,
+                });
+            }
+        }
+    }
+    outcomes
+}
+
+/// Summary returned after ingesting a `.scip` file.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScipIngestReport {
+    pub language: String,
+    pub scip_path: String,
+    pub documents_seen: usize,
+    pub definitions_seen: usize,
+    pub edges_ingested: usize,
+}
+
+/// Extract a readable `(qualifier, simple_name)` from a SCIP symbol string.
+///
+/// Examples:
+/// - `scip-typescript npm app 1.0 \`fmt.ts\`/Formatter#format(number).`
+///   -> `(Some("Formatter"), "format")`
+/// - `scip-python python app 1.0 \`mod\`/compute().`
+///   -> `(None, "compute")`
+/// - `local 42` -> skipped (caller handles `local `)
+pub fn parse_scip_symbol(symbol: &str) -> Option<(Option<String>, String)> {
+    let trimmed = symbol.trim();
+    if trimmed.is_empty() || trimmed.starts_with("local ") {
+        return None;
+    }
+    // Strip trailing descriptor markers like `.` or `().` or `(#param).`.
+    let clean = trimmed.trim_end_matches('.');
+    // Take the descriptor part after the last `/` (if any).
+    let descriptor = clean.rsplit('/').next().unwrap_or(clean);
+    let mut parts: Vec<String> = Vec::new();
+    for seg in descriptor.split('#') {
+        let seg = seg.trim_matches('`').trim();
+        if seg.is_empty() {
+            continue;
+        }
+        // Strip parameter signatures: `format(number)` -> `format`
+        let base = seg.split('(').next().unwrap_or(seg).trim();
+        let base = base.trim_matches('`').trim();
+        if !base.is_empty() {
+            parts.push(base.to_string());
+        }
+    }
+    let name = parts.pop()?;
+    let qualifier = parts.pop();
+    Some((qualifier, name))
+}
+
+fn occurrence_line(range: &[i32]) -> usize {
+    range.first().copied().unwrap_or(0).max(0) as usize + 1
+}
+
+/// Convert a decoded `scip::types::Index` into persisted [`ScipEdgeRecord`]s.
+pub fn extract_scip_edges(index: &Index, language: &str) -> (usize, Vec<ScipEdgeRecord>) {
+    let lang = canonical_lang(language);
+    let mut def_locations: HashMap<String, (String, usize, Option<String>, String)> =
+        HashMap::new();
+
+    // Pass 1: collect all symbol definitions and their enclosing file/line.
+    for doc in &index.documents {
+        let file = normalize_rel(&doc.relative_path);
+        for occ in &doc.occurrences {
+            if occ.symbol.is_empty() || occ.symbol.starts_with("local ") {
+                continue;
+            }
+            let is_def = (occ.symbol_roles & SymbolRole::Definition as i32) != 0;
+            if is_def {
+                let line = occurrence_line(&occ.range);
+                let parsed = parse_scip_symbol(&occ.symbol);
+                let (qual, name) = parsed.unwrap_or_else(|| (None, occ.symbol.clone()));
+                def_locations.insert(occ.symbol.clone(), (file.clone(), line, qual, name));
+            }
+        }
+    }
+
+    // Pass 2: collect non-definition, non-import reference occurrences and
+    // attribute each to its enclosing definition (sorted by line in the file).
+    let mut edges: Vec<ScipEdgeRecord> = Vec::new();
+    let mut seen: HashSet<(String, String, String, usize, String)> = HashSet::new();
+
+    for doc in &index.documents {
+        let file = normalize_rel(&doc.relative_path);
+        let mut doc_defs: Vec<(usize, String)> = doc
+            .occurrences
+            .iter()
+            .filter(|o| {
+                !o.symbol.is_empty()
+                    && !o.symbol.starts_with("local ")
+                    && (o.symbol_roles & SymbolRole::Definition as i32) != 0
+            })
+            .filter_map(|o| {
+                let line = occurrence_line(&o.range);
+                let (q, name) = parse_scip_symbol(&o.symbol)?;
+                let caller = match q {
+                    Some(parent) => format!("{parent}.{name}"),
+                    None => name,
+                };
+                Some((line, caller))
+            })
+            .collect();
+        doc_defs.sort_by_key(|(line, _)| *line);
+
+        for occ in &doc.occurrences {
+            if occ.symbol.is_empty() || occ.symbol.starts_with("local ") {
+                continue;
+            }
+            let is_def = (occ.symbol_roles & SymbolRole::Definition as i32) != 0;
+            let is_import = (occ.symbol_roles & SymbolRole::Import as i32) != 0;
+            if is_def || is_import {
+                continue;
+            }
+            let line = occurrence_line(&occ.range);
+            let Some((qual, callee)) = parse_scip_symbol(&occ.symbol) else {
+                continue;
+            };
+            let caller = doc_defs
+                .iter()
+                .rev()
+                .find(|(def_line, _)| *def_line <= line)
+                .map(|(_, c)| c.clone())
+                .unwrap_or_else(|| MODULE_SCOPE.to_string());
+            let target_file = def_locations.get(&occ.symbol).map(|(f, _, _, _)| f.clone());
+            let key = (
+                file.clone(),
+                caller.clone(),
+                callee.clone(),
+                line,
+                occ.symbol.clone(),
+            );
+            if seen.insert(key) {
+                edges.push(ScipEdgeRecord {
+                    from_file: file.clone(),
+                    caller,
+                    callee,
+                    qualifier: qual,
+                    line,
+                    target_symbol: occ.symbol.clone(),
+                    target_file,
+                    language: lang.clone(),
+                    resolution_tier: ResolutionTier::ScipResolved.as_str().to_string(),
+                });
+            }
+        }
+    }
+
+    (def_locations.len(), edges)
+}
+
+/// Decode a `.scip` binary file via the official `scip` crate.
+pub fn parse_scip_bytes(bytes: &[u8]) -> Result<Index, String> {
+    Index::parse_from_bytes(bytes).map_err(|e| format!("failed to parse SCIP protobuf: {e}"))
+}
+
+/// Ingest a `.scip` file into `<root>/.trace/trace.db`.
+///
+/// Only pilot languages (`typescript`, `python`) are accepted here.
+pub fn ingest_scip_file(
+    root: &Path,
+    scip_path: &Path,
+    lang: &str,
+) -> Result<ScipIngestReport, String> {
+    let canon = canonical_lang(lang);
+    if !PILOT_LANGUAGES.contains(&canon.as_str()) {
+        return Err(format!(
+            "SCIP pilot supports TypeScript and Python only (got '{lang}'); leaving Tree-sitter edges in place"
+        ));
+    }
+    let bytes = std::fs::read(scip_path)
+        .map_err(|e| format!("failed to read {}: {e}", scip_path.display()))?;
+    let index = parse_scip_bytes(&bytes)?;
+    let (definitions_seen, edges) = extract_scip_edges(&index, &canon);
+    let db_path = root.join(".trace/trace.db");
+    let mut store = TraceStore::open(&db_path)
+        .map_err(|e| format!("failed to open {}: {e}", db_path.display()))?;
+    let count = store
+        .replace_scip_edges(&canon, &edges)
+        .map_err(|e| format!("failed to save SCIP edges: {e}"))?;
+
+    Ok(ScipIngestReport {
+        language: canon,
+        scip_path: scip_path.display().to_string(),
+        documents_seen: index.documents.len(),
+        definitions_seen,
+        edges_ingested: count,
+    })
+}
+
+/// Merge persisted SCIP edges into a `StructuralGraph`'s call edges:
+/// - When a Tree-sitter edge and a SCIP edge share the same call site
+///   `(from_file, line, callee)`:
+///   - Prefer SCIP (`resolution_tier = "scip_resolved"`).
+///   - Keep the Tree-sitter edge only if its qualifier/target differs from SCIP.
+/// - All remaining Tree-sitter edges remain untouched with `resolution_tier = "tree_sitter"`.
+pub fn merge_scip_edges_into_graph(graph: &mut StructuralGraph, scip_edges: &[ScipEdgeRecord]) {
+    if scip_edges.is_empty() {
+        return;
+    }
+    let mut by_file: BTreeMap<&str, Vec<&ScipEdgeRecord>> = BTreeMap::new();
+    for edge in scip_edges {
+        by_file.entry(edge.from_file.as_str()).or_default().push(edge);
+    }
+
+    for (rel, scip_list) in by_file {
+        let Some(existing) = graph.file(rel).cloned() else {
+            continue;
+        };
+        let mut updated = existing;
+        // Map (line, callee) -> set of qualifiers resolved by SCIP at that call site.
+        let mut scip_sites: HashMap<(usize, String), HashSet<Option<String>>> = HashMap::new();
+        for se in &scip_list {
+            scip_sites
+                .entry((se.line, se.callee.clone()))
+                .or_default()
+                .insert(se.qualifier.clone());
+        }
+
+        let mut merged_edges: Vec<CallEdge> = Vec::with_capacity(
+            updated.facts.call_edges.len() + scip_list.len(),
+        );
+        // Add SCIP-resolved edges first.
+        for se in scip_list {
+            merged_edges.push(CallEdge {
+                from_file: rel.into(),
+                caller: se.caller.clone(),
+                callee: se.callee.clone(),
+                qualifier: se.qualifier.clone(),
+                line: se.line,
+                resolution_tier: ResolutionTier::ScipResolved,
+            });
+        }
+        // Keep Tree-sitter edges unless SCIP resolved the exact same target at that call site.
+        for te in updated.facts.call_edges {
+            if te.resolution_tier == ResolutionTier::ScipResolved {
+                continue;
+            }
+            let key = (te.line, te.callee.clone());
+            let shadowed = scip_sites
+                .get(&key)
+                .is_some_and(|quals| quals.contains(&te.qualifier) || te.qualifier.is_none());
+            if !shadowed {
+                merged_edges.push(te);
+            }
+        }
+        updated.facts.call_edges = merged_edges;
+        graph.insert_file(rel.to_string(), updated);
+    }
+}
+
+/// Resolve an optional SCIP index file path relative to `root`.
+pub fn resolve_scip_path(root: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scip::types::{Document, Occurrence};
+
+    fn make_overload_scip_index() -> Index {
+        let mut idx = Index::new();
+
+        // Definitions: StringFormatter#format and NumberFormatter#format
+        let mut defs_doc = Document::new();
+        defs_doc.relative_path = "src/formatters.ts".into();
+        defs_doc.language = "TypeScript".into();
+
+        let mut def_str = Occurrence::new();
+        def_str.range = vec![1, 2, 8];
+        def_str.symbol = "scip-typescript npm app 1.0 `formatters.ts`/StringFormatter#format().".into();
+        def_str.symbol_roles = SymbolRole::Definition as i32;
+        defs_doc.occurrences.push(def_str);
+
+        let mut def_num = Occurrence::new();
+        def_num.range = vec![5, 2, 8];
+        def_num.symbol = "scip-typescript npm app 1.0 `formatters.ts`/NumberFormatter#format().".into();
+        def_num.symbol_roles = SymbolRole::Definition as i32;
+        defs_doc.occurrences.push(def_num);
+        idx.documents.push(defs_doc);
+
+        // Caller file with an ambiguous call on line 3 that SCIP resolves to NumberFormatter#format.
+        let mut app_doc = Document::new();
+        app_doc.relative_path = "src/app.ts".into();
+        app_doc.language = "TypeScript".into();
+
+        let mut def_main = Occurrence::new();
+        def_main.range = vec![1, 16, 20];
+        def_main.symbol = "scip-typescript npm app 1.0 `app.ts`/render().".into();
+        def_main.symbol_roles = SymbolRole::Definition as i32;
+        app_doc.occurrences.push(def_main);
+
+        let mut call_ref = Occurrence::new();
+        call_ref.range = vec![2, 10, 16]; // 1-based line 3
+        call_ref.symbol = "scip-typescript npm app 1.0 `formatters.ts`/NumberFormatter#format().".into();
+        call_ref.symbol_roles = 0; // reference
+        app_doc.occurrences.push(call_ref);
+
+        idx.documents.push(app_doc);
+        idx
+    }
+
+    #[test]
+    fn parses_real_scip_protobuf_bytes_and_extracts_edges() {
+        let index = make_overload_scip_index();
+        let bytes = index.write_to_bytes().unwrap();
+        let decoded = parse_scip_bytes(&bytes).unwrap();
+        let (defs, edges) = extract_scip_edges(&decoded, "typescript");
+        assert_eq!(defs, 3);
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].from_file, "src/app.ts");
+        assert_eq!(edges[0].caller, "render");
+        assert_eq!(edges[0].callee, "format");
+        assert_eq!(edges[0].qualifier.as_deref(), Some("NumberFormatter"));
+        assert_eq!(edges[0].line, 3);
+        assert_eq!(edges[0].target_file.as_deref(), Some("src/formatters.ts"));
+        assert_eq!(edges[0].resolution_tier, "scip_resolved");
+    }
+
+    #[test]
+    fn registry_skips_missing_indexer_without_failing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut cfg = TraceConfig::default();
+        cfg.scip.enabled = true;
+        cfg.scip
+            .indexer_command
+            .insert("typescript".into(), "definitely-nonexistent-scip-bin index".into());
+        cfg.save(dir.path()).unwrap();
+
+        let outcomes = run_available_indexers(dir.path(), &["typescript".into(), "lua".into()]);
+        assert_eq!(outcomes.len(), 2);
+        assert!(matches!(outcomes[0], IndexerOutcome::Skipped { .. }));
+        assert!(matches!(outcomes[1], IndexerOutcome::Skipped { .. }));
+    }
+
+    #[test]
+    fn rejects_non_pilot_language_on_ingest() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let scip_file = dir.path().join("index.scip");
+        std::fs::write(&scip_file, []).unwrap();
+        let err = ingest_scip_file(dir.path(), &scip_file, "java").unwrap_err();
+        assert!(err.contains("TypeScript and Python only"));
+    }
+}
