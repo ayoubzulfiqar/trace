@@ -91,10 +91,43 @@ Note that `.gitignore` still wins for anything git ignores — un-ignore it ther
 
 | File | Contents | Safe to delete |
 |---|---|---|
-| `trace.db` | Index cache, sessions, touched files, events | Yes — costs a re-index, loses history |
+| `trace.db` | Per-project index cache, `scip_edges` (schema v4), sessions, touched files, events | Yes — costs a re-index, loses history |
 | `trace.db-wal`, `trace.db-shm` | SQLite write-ahead log | Yes, when trace is not running |
+| `topology.sqlite` | Cross-repo topology index (opt-in via `[topology] enabled = true`) | Yes — rebuild anytime with `trace topology scan` |
+| `topology.json` | Registered projects for cross-repo topology | Commit if shared by the team |
+| `config.toml` | Optional feature flags (`[topology]`, `[scip]`, `[shared_graph]`) | Optional (all flags default to `false`) |
 | `adr.lock` | Serialises decision numbering | Yes |
 | `.gitignore` | Written by trace so the directory is never committed | Keep |
+
+### Feature flags (`.trace/config.toml`)
+
+All new modes default to disabled:
+
+```toml
+[topology]
+enabled = false
+
+[scip]
+enabled = false
+# Optional per-language overrides:
+# [scip.indexer_command]
+# typescript = "scip-typescript index"
+# python = "scip-python index ."
+
+[shared_graph]
+enabled = false
+# location = "/mnt/team-graphs/my-repo"
+# max_staleness_secs = 3600
+# auth_token = "shared-secret"
+```
+
+### Migration note: `trace.db` vs `topology.sqlite`
+
+Existing single-repo installations keep using `.trace/trace.db` (upgraded idempotently in place to schema version 4, which adds the `scip_edges` table). Cross-repo topology uses a **separate** database file at `.trace/topology.sqlite` so multi-repo scans never mix into or overwrite any project's session history, checkpoints, or decisions.
+
+- **Back up single-repo state:** copy `.trace/trace.db` (while `trace` is stopped, or via `sqlite3 .trace/trace.db ".backup backup.db"`).
+- **Reset only topology:** `rm -f .trace/topology.sqlite .trace/topology.sqlite-wal .trace/topology.sqlite-shm && trace topology scan`.
+- **Reset single-repo index cache without losing history:** `trace scan --reset`.
 
 **In your home directory** — `$TRACE_HOME`, default `~/.trace/`:
 

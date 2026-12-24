@@ -1,6 +1,6 @@
 # Tool reference
 
-The 20 tools trace exposes over MCP (plus built-in MCP resources and prompts): what each one is for, what you pass it, and what comes back. Your agent calls these; you rarely do.
+The 24 tools trace exposes over MCP (plus built-in MCP resources and prompts): what each one is for, what you pass it, and what comes back. Your agent calls these; you rarely do.
 
 [Documentation index](README.md) · [Getting started](USAGE.md) · [How it works](concepts.md) · [CLI reference](cli.md)
 
@@ -11,6 +11,7 @@ Every tool returns JSON. Paths are relative to the project root (absolute paths 
 | Group | Tools |
 |---|---|
 | [1. Code structure](#1-code-structure) | `get_symbol_outline`, `find_symbol`, `find_callers`, `find_callees`, `get_imports`, `find_importers`, `list_routes`, `find_impact`, `find_cycles`, `get_repo_overview`, `get_task_context` |
+| [6. Cross-repo topology](#6-cross-repo-topology) | `list_projects`, `find_cross_repo_callers`, `get_cross_repo_impact` |
 | [2. Guardrails](#2-guardrails) | `eval_plan`, `list_rules` |
 | [3. Decisions](#3-decisions) | `search_decisions`, `record_decision` |
 | [4. Session memory & checkpoints](#4-session-memory) | `trace_checkpoint`, `record_session`, `get_recent_history`, `get_file_history` |
@@ -89,13 +90,16 @@ Every place a function or method is called.
  "callers":[{"caller":"<module>","file":"src/controllers/users.ts","line":8,"confidence":"name"}]}
 ```
 
-Each caller carries a `confidence`:
+Each caller carries a `confidence` and an additive `resolution_tier` (`"scip_resolved"`, `"tree_sitter"`, or `"manifest_only"`):
 
-| Confidence | Meaning |
+| Field / Value | Meaning |
 |---|---|
-| `exact` | Name and receiver both match the qualified query |
-| `name` | The name matches, and the query did not ask for a particular type |
-| `possible` | Called through a receiver whose type is not statically known |
+| `confidence: exact` | Name and receiver both match the qualified query |
+| `confidence: name` | The name matches, and the query did not ask for a particular type |
+| `confidence: possible` | Called through a receiver whose type is not statically known |
+| `resolution_tier: scip_resolved` | Compiler-verified edge ingested via `trace scip ingest` (ranked first) |
+| `resolution_tier: tree_sitter` | Default AST edge extracted by Tree-sitter |
+| `resolution_tier: manifest_only` | Edge inferred only from project manifest metadata |
 
 `caller` is the enclosing function; `<module>` means top-level code. `via` names the receiver the call went through.
 
@@ -117,7 +121,7 @@ The other direction: what a function calls.
    "via":"self.ready","defined_at":["src/invariant.rs:197"]}]}
 ```
 
-`defined_at` lists the definitions in this repository that the call may reach; calls into third-party libraries have none.
+`defined_at` lists the definitions in this repository that the call may reach; calls into third-party libraries have none. Each callee also includes an additive `resolution_tier` field (`"scip_resolved"`, `"tree_sitter"`, or `"manifest_only"`).
 
 **Use it when** tracing what a function actually does, or finding its dependencies before moving it.
 
@@ -205,6 +209,63 @@ Detect circular import chains across repository files (optionally filtered by `p
 ### `get_repo_overview`
 
 Directory-level module breakdown, language counts, and most-imported hub files.
+
+### `get_task_context`
+
+One-shot discovery tool replacing a chain of sequential symbol/caller/callee/importer lookups. Extracts candidate symbols and paths lexically from `task_description` (no LLM call), queries the structural graph, ranks by centrality, git recency, and `.architectural-rules.json` proximity, and returns a compact token-bounded payload.
+
+| Argument | Type | Default | Meaning |
+|---|---|---|---|
+| `task_description` **(required)** | string | — | Natural-language task description naming files, symbols, or behaviors |
+| `scope` | string | — | Optional path prefix restricting results to a directory or file |
+| `max_tokens` | integer | `2000` (`64..=32000`) | Approximate token budget; lowest-ranked entries are dropped when exceeded |
+
+Returns:
+
+```json
+{
+  "summary": "Found 6 relevant symbol(s) across 3 file(s) ...",
+  "entries": [
+    {
+      "file": "src/tokens.rs",
+      "symbol": "verify_token",
+      "line_range": [2, 5],
+      "kind": "function",
+      "rationale": "exact match for `verify_token`",
+      "relevance_score": 0.91
+    }
+  ],
+  "suggested_next_tools": ["find_impact", "get_symbol_outline", "eval_plan"],
+  "truncated": false
+}
+```
+
+Pair with the built-in MCP prompt `explain_task_context`.
+
+## 6. Cross-repo topology
+
+Requires `[topology] enabled = true` in `.trace/config.toml`, `.trace/topology.json`, and a scanned `.trace/topology.sqlite` (see [docs/topology.md](topology.md)).
+
+### `list_projects`
+
+No arguments. Lists all registered projects with root markers, existence, file/symbol counts, and index freshness.
+
+### `find_cross_repo_callers`
+
+| Argument | Type | Default | Meaning |
+|---|---|---|---|
+| `symbol` **(required)** | string | — | Symbol name (optionally qualified) to search across registered projects |
+| `project` | string | — | Optional defining project name filter |
+
+Returns definitions and callers across all projects, prioritizing `manifest_linked` cross-repo callers.
+
+### `get_cross_repo_impact`
+
+| Argument | Type | Default | Meaning |
+|---|---|---|---|
+| `symbol` **(required)** | string | — | Symbol name whose transitive cross-repo impact to compute |
+
+Returns definitions, `impacted_projects`, callers, and relevant manifest `dependency_edges`.
 
 ## 2. Guardrails
 

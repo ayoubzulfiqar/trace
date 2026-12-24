@@ -59,6 +59,20 @@ Restart your agent or IDE and ask a structural question (for example: *"Find eve
 
 ---
 
+## What's new
+
+Recent additions close the gap with centralized code-graph services while keeping `trace` local-first, offline, and opt-in:
+
+- **`get_task_context` orchestration tool** — One MCP call replaces a chain of sequential discovery calls: extracts candidate symbols and paths lexically, gathers definitions/callers/callees/importers, ranks by graph centrality, git recency, and architectural rule proximity, and returns a compact token-bounded payload (paired with the `explain_task_context` prompt).
+- **Cross-repo topology (`[topology] enabled = true`)** — Register sibling repositories in `.trace/topology.json`, run `trace topology init` and `trace topology scan` to populate a shared `.trace/topology.sqlite` (keeping each repo's own `.trace/trace.db`), resolve manifest-based dependency edges (`package.json`, `go.mod`, `Cargo.toml`, `pyproject.toml`), and query `list_projects`, `find_cross_repo_callers`, and `get_cross_repo_impact`. See [docs/topology.md](docs/topology.md).
+- **SCIP ingestion (`[scip] enabled = true`, TS/Python pilot)** — Decodes `.scip` indexes via the official `scip` Rust crate (no hand-rolled protobuf parser), merges compiler-verified edges with `resolution_tier = "scip_resolved"` into SQLite schema v4 (`scip_edges`), and ships a per-language indexer registry that skips missing indexers cleanly while leaving Tree-sitter edges intact. Expose `resolution_tier` additively in `find_callers` / `find_callees`.
+- **Language plugin registry + Terraform (HCL)** — All 18 original languages now run through the unified `LanguagePlugin` registry in `src/lang_plugin.rs`, with **Terraform / HCL** (`.tf`, `.tfvars`, `.hcl`) added as the 19th language. See [docs/adding-a-language.md](docs/adding-a-language.md).
+- **Shared team graph mode (experimental, `[shared_graph] enabled = false`)** — Publish portable read-only SQLite snapshots (`trace publish --to <dir>`) and connect developer machines (`trace connect <location>` / `trace disconnect`) with optional shared-token auth and staleness fallback to local indexing. See [docs/shared-graph.md](docs/shared-graph.md).
+
+> **Database note:** Per-project state remains in `.trace/trace.db` for backward compatibility, while cross-repo topology lives separately in `.trace/topology.sqlite`. See [docs/configuration.md](docs/configuration.md#4-where-trace-stores-data) for backup and reset instructions.
+
+---
+
 ## What trace Provides
 
 ### 1. Structural Code Intelligence

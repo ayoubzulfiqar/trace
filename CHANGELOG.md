@@ -4,6 +4,28 @@ All notable changes to trace are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+### Added
+
+- **Phase 1 — `get_task_context` orchestration tool & feature-flag config:**
+  - Added `.trace/config.toml` loader (`src/config.rs`) with `[topology]`, `[scip]`, and `[shared_graph]` flags defaulting to `false`.
+  - Added MCP tool `get_task_context(task_description, scope?, max_tokens?)` with lexical candidate extraction, graph expansion, composite scoring (match, centrality, git recency, `.architectural-rules.json` proximity), and token-budget truncation.
+  - Added MCP prompt `explain_task_context` and integration test `tests/task_context.rs`.
+- **Phase 2 — Cross-repo topology:**
+  - Added `.trace/topology.json` support, `trace topology init` and `trace topology scan`, and separate `.trace/topology.sqlite` store with incremental per-project syncing.
+  - Added manifest-based dependency resolution (`package.json`, `go.mod`, `Cargo.toml`, `pyproject.toml`) marking manifest-only edges with `confidence = "manifest_only"`.
+  - Added MCP tools `list_projects`, `find_cross_repo_callers`, and `get_cross_repo_impact`, daemon watcher integration when enabled, `docs/topology.md`, and `tests/topology.rs`.
+- **Phase 3 — SCIP ingestion (TypeScript & Python pilot):**
+  - Integrated the official `scip` (`0.10`) and `protobuf` (`3.7`) Rust crates (`src/scip_ingest.rs`) instead of custom protobuf parsing.
+  - Added thin per-language SCIP indexer registry with skip-with-reason semantics when an indexer binary is missing.
+  - Added `resolution_tier` (`tree_sitter` default, `scip_resolved`, `manifest_only`) on `CallEdge`, schema v4 migration adding `scip_edges`, `trace scip ingest <path> --lang <lang>`, additive `resolution_tier` on `find_callers` / `find_callees`, and overload resolution test `tests/scip_ingest.rs`.
+- **Phase 4 — Language plugin mechanism & Terraform (HCL):**
+  - Added `LanguagePlugin` trait and `LanguageRegistry` (`src/lang_plugin.rs`) migrating all 18 existing languages with no behavior changes.
+  - Added Terraform (HCL) support via `tree-sitter-hcl = "1.1"` extracting blocks/resources, module sources, and attribute references.
+  - Added `docs/adding-a-language.md` and `tests/terraform_plugin.rs`.
+- **Phase 5 — Shared team graph mode (experimental, opt-in):**
+  - Added `trace publish`, `trace connect <location>`, and `trace disconnect` (`src/shared_graph.rs`) using portable SQLite snapshots (`VACUUM INTO`) + `manifest.json`, read-only serving (`SQLITE_OPEN_READ_ONLY`), shared-token auth check, and staleness fallback to local indexing.
+  - Added `docs/shared-graph.md` and `tests/shared_graph.rs`.
+
 ## [2.9.0] — 2026-12-05
 
 Code intelligence graph queries, MCP resources and prompts, richer architectural invariants, multi-task checkpointing, and CLI workflow diagnostics.
