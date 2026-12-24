@@ -35,6 +35,7 @@ pub mod scan;
 pub mod scip_ingest;
 pub mod service;
 pub mod setup;
+pub mod shared_graph;
 pub mod store;
 pub mod structural;
 pub mod task_context;

@@ -162,6 +162,47 @@ enum Commands {
         #[command(subcommand)]
         action: ScipAction,
     },
+    /// [Experimental] Publish a portable read-only SQLite snapshot + manifest
+    Publish {
+        /// Output directory for snapshot.sqlite and manifest.json (default: [shared_graph].location)
+        #[arg(long)]
+        to: Option<PathBuf>,
+        /// Project root (default: discovered from the current directory)
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Optional shared secret token recorded as a hash in manifest.json
+        #[arg(long)]
+        token: Option<String>,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+    /// [Experimental] Connect this workspace to a published read-only graph snapshot
+    Connect {
+        /// Directory containing snapshot.sqlite and manifest.json
+        location: PathBuf,
+        /// Project root (default: discovered from the current directory)
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Fall back to local indexing when snapshot is older than this many seconds
+        #[arg(long)]
+        max_staleness_secs: Option<u64>,
+        /// Optional shared secret token matching the published manifest
+        #[arg(long)]
+        token: Option<String>,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+    /// [Experimental] Disconnect from a shared graph snapshot and revert to local-only mode
+    Disconnect {
+        /// Project root (default: discovered from the current directory)
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
     /// Print a shell completion script (bash, zsh, fish, elvish, powershell)
     Completions {
         /// Target shell
@@ -440,6 +481,20 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 json,
             } => return scip_ingest_cmd(resolve_root(root)?, path, lang, json),
         },
+        Commands::Publish {
+            to,
+            root,
+            token,
+            json,
+        } => return publish_cmd(resolve_root(root)?, to, token, json),
+        Commands::Connect {
+            location,
+            root,
+            max_staleness_secs,
+            token,
+            json,
+        } => return connect_cmd(resolve_root(root)?, location, max_staleness_secs, token, json),
+        Commands::Disconnect { root, json } => return disconnect_cmd(resolve_root(root)?, json),
         Commands::Completions { shell } => {
             clap_complete::generate(shell, &mut Cli::command(), "trace", &mut std::io::stdout());
         }
@@ -1057,6 +1112,85 @@ fn scip_ingest_cmd(root: PathBuf, path: PathBuf, lang: String, as_json: bool) ->
         if !trace::config::TraceConfig::load(&root).is_ok_and(|c| c.scip.enabled) {
             println!("Note: set `[scip] enabled = true` in .trace/config.toml to merge SCIP edges into queries.");
         }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn publish_cmd(
+    root: PathBuf,
+    to: Option<PathBuf>,
+    token: Option<String>,
+    as_json: bool,
+) -> Result<ExitCode> {
+    let cfg = trace::config::TraceConfig::load(&root).map_err(anyhow::Error::msg)?;
+    let dest = to
+        .or_else(|| cfg.shared_graph.location.as_deref().map(PathBuf::from))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing destination directory: pass `--to <dir>` or set `[shared_graph].location` in .trace/config.toml"
+            )
+        })?;
+    let effective_token = token.or(cfg.shared_graph.auth_token);
+    let report = trace::shared_graph::publish_snapshot(&root, &dest, effective_token.as_deref())
+        .map_err(anyhow::Error::msg)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Published snapshot to {} ({} files, {} symbols, hash {})",
+            report.location,
+            report.manifest.file_count,
+            report.manifest.symbol_count,
+            report.manifest.snapshot_hash
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn connect_cmd(
+    root: PathBuf,
+    location: PathBuf,
+    max_staleness_secs: Option<u64>,
+    token: Option<String>,
+    as_json: bool,
+) -> Result<ExitCode> {
+    let manifest =
+        trace::shared_graph::connect(&root, &location, max_staleness_secs, token)
+            .map_err(anyhow::Error::msg)?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "connected": true,
+                "location": location.display().to_string(),
+                "manifest": manifest,
+            }))?
+        );
+    } else {
+        println!(
+            "Connected to shared snapshot at {} ({} files, {} symbols, hash {})",
+            location.display(),
+            manifest.file_count,
+            manifest.symbol_count,
+            manifest.snapshot_hash
+        );
+        println!("Note: shared team graph mode is experimental.");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn disconnect_cmd(root: PathBuf, as_json: bool) -> Result<ExitCode> {
+    let cfg_path = trace::shared_graph::disconnect(&root).map_err(anyhow::Error::msg)?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "connected": false,
+                "config": cfg_path.display().to_string(),
+            }))?
+        );
+    } else {
+        println!("Disconnected from shared graph snapshot; reverted to local-only mode.");
     }
     Ok(ExitCode::SUCCESS)
 }

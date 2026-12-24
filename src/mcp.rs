@@ -253,12 +253,44 @@ impl Server {
             state.cache_loaded = true;
         }
         if !state.cache_loaded {
+            if let Ok(cfg) = crate::config::TraceConfig::load(&self.root) {
+                if cfg.shared_graph.enabled {
+                    match crate::shared_graph::load_fresh_snapshot(&cfg.shared_graph) {
+                        Ok((_manifest, entries)) => {
+                            write(&self.graph).replace_files(entries);
+                            state.cache_loaded = true;
+                            state.last_refresh = Some(Instant::now());
+                            self.ready.store(true, Ordering::SeqCst);
+                            return Ok(None);
+                        }
+                        Err(reason) => {
+                            eprintln!(
+                                "trace: shared snapshot unavailable ({reason}); falling back to local indexing"
+                            );
+                        }
+                    }
+                }
+            }
             let cached = lock(&self.store).load_index().unwrap_or_else(|e| {
                 eprintln!("trace: ignoring unreadable index cache: {e}");
                 Vec::new()
             });
             write(&self.graph).replace_files(cached);
             state.cache_loaded = true;
+        }
+        if mode == Refresh::IfStale {
+            if let Ok(cfg) = crate::config::TraceConfig::load(&self.root) {
+                if cfg.shared_graph.enabled {
+                    if let Ok((_manifest, entries)) =
+                        crate::shared_graph::load_fresh_snapshot(&cfg.shared_graph)
+                    {
+                        write(&self.graph).replace_files(entries);
+                        state.last_refresh = Some(Instant::now());
+                        self.ready.store(true, Ordering::SeqCst);
+                        return Ok(None);
+                    }
+                }
+            }
         }
         let rebuild = matches!(mode, Refresh::Full | Refresh::Reset);
         let (changes, files_before) = {
