@@ -23,6 +23,7 @@
 
 pub mod adr;
 pub mod checkpoint;
+pub mod config;
 pub mod daemon;
 pub mod humanize;
 pub mod invariant;
@@ -34,6 +35,7 @@ pub mod service;
 pub mod setup;
 pub mod store;
 pub mod structural;
+pub mod task_context;
 pub mod tree_sitter_detector;
 
 /// Bump to invalidate every cached extraction (a changed extractor = a changed

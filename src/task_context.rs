@@ -1,0 +1,787 @@
+//! `get_task_context` orchestration: one deterministic MCP call that replaces
+//! a chain of sequential discovery calls.
+//!
+//! Steps (no LLM calls, fully offline):
+//! 1. Lexically extract candidate file paths, qualified symbols, and
+//!    identifiers from `task_description`.
+//! 2. Query the [`StructuralGraph`] for definitions, callers, callees,
+//!    imports/importers, and impacted modules.
+//! 3. Rank entries with a composite score combining lexical match strength,
+//!    graph centrality (in/out degree), git recency (when available), and
+//!    proximity to `.architectural-rules.json`/`.yaml` rules.
+//! 4. Return a compact payload honoring `max_tokens`.
+
+use crate::invariant::RulesConfig;
+use crate::model::normalize_rel;
+use crate::structural::{path_has_prefix, split_qualified, StructuralGraph, Symbol, SymbolQuery};
+use globset::GlobBuilder;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::process::Command;
+
+/// Default token budget when callers omit `max_tokens`.
+pub const DEFAULT_MAX_TOKENS: usize = 2000;
+
+/// Minimum allowed token budget.
+pub const MIN_MAX_TOKENS: usize = 64;
+
+/// Maximum allowed token budget.
+pub const MAX_MAX_TOKENS: usize = 32_000;
+
+/// One ranked entry returned by `get_task_context`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ContextEntry {
+    pub file: String,
+    pub symbol: String,
+    pub line_range: [usize; 2],
+    pub kind: String,
+    pub rationale: String,
+    pub relevance_score: f64,
+}
+
+/// Compact response payload for `get_task_context`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TaskContext {
+    pub summary: String,
+    pub entries: Vec<ContextEntry>,
+    pub suggested_next_tools: Vec<String>,
+    pub truncated: bool,
+}
+
+/// Candidates extracted lexically from a task description.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ExtractedCandidates {
+    pub file_paths: Vec<String>,
+    pub qualified_symbols: Vec<String>,
+    pub identifiers: Vec<String>,
+}
+
+const STOPWORDS: &[&str] = &[
+    "a", "add", "all", "also", "an", "and", "any", "are", "as", "at", "be", "been", "before",
+    "between", "both", "but", "by", "call", "called", "caller", "callers", "can", "change",
+    "changes", "check", "class", "code", "create", "current", "data", "do", "does", "done", "each",
+    "edit", "ensure", "error", "every", "existing", "file", "files", "fix", "for", "from",
+    "function", "get", "give", "handle", "has", "have", "how", "if", "implement", "in", "into",
+    "is", "it", "its", "keep", "like", "line", "list", "make", "method", "modify", "module",
+    "more", "move", "must", "name", "need", "needs", "new", "not", "now", "of", "on", "one",
+    "only", "or", "other", "our", "out", "over", "part", "pass", "path", "read", "refactor",
+    "remove", "rename", "replace", "repo", "return", "run", "same", "save", "see", "set", "should",
+    "show", "so", "some", "start", "support", "system", "task", "test", "tests", "than", "that",
+    "the", "their", "them", "then", "there", "these", "this", "those", "through", "to", "tool",
+    "type", "up", "update", "use", "used", "using", "value", "values", "via", "want", "was", "we",
+    "when", "where", "which", "while", "who", "will", "with", "without", "work", "would", "write",
+];
+
+fn is_stopword(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    STOPWORDS.binary_search(&lower.as_str()).is_ok()
+}
+
+fn looks_like_file_path(token: &str) -> bool {
+    if token.contains('/') && token.chars().any(|c| c.is_ascii_alphanumeric()) {
+        return true;
+    }
+    if let Some((stem, ext)) = token.rsplit_once('.') {
+        if !stem.is_empty()
+            && !ext.is_empty()
+            && ext.len() <= 8
+            && crate::tree_sitter_detector::Lang::from_ext(ext).is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn looks_code_like(token: &str) -> bool {
+    if token.contains('_') {
+        return true;
+    }
+    let has_upper = token.chars().any(|c| c.is_ascii_uppercase());
+    let has_lower = token.chars().any(|c| c.is_ascii_lowercase());
+    // camelCase or PascalCase identifier (avoid matching single capitalized sentence starters).
+    if has_upper && has_lower {
+        let rest_has_upper = token.chars().skip(1).any(|c| c.is_ascii_uppercase());
+        if rest_has_upper {
+            return true;
+        }
+    }
+    false
+}
+
+/// Lightweight lexical extractor for task descriptions (no LLM call).
+pub fn extract_candidates(task_description: &str) -> ExtractedCandidates {
+    let mut file_paths = Vec::new();
+    let mut qualified_symbols = Vec::new();
+    let mut identifiers = Vec::new();
+
+    let mut seen_files = HashSet::new();
+    let mut seen_qual = HashSet::new();
+    let mut seen_id = HashSet::new();
+
+    // Split on whitespace and obvious delimiters, preserving `/`, `.`, `:`, `_`, `-`.
+    for raw in task_description.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '`' | '\'' | '"' | '?' | '!'
+            )
+    }) {
+        let token = raw.trim_matches(|c: char| matches!(c, '.' | ':' | '-' | '*'));
+        if token.len() < 2 {
+            continue;
+        }
+        // Strip trailing line references like `src/foo.rs:42`.
+        let cleaned = match token.rsplit_once(':') {
+            Some((left, right))
+                if !right.is_empty()
+                    && right.chars().all(|c| c.is_ascii_digit())
+                    && !left.ends_with(':') =>
+            {
+                left
+            }
+            _ => token,
+        };
+
+        if looks_like_file_path(cleaned) && !cleaned.contains("::") {
+            let norm = normalize_rel(cleaned);
+            if !norm.is_empty() && seen_files.insert(norm.clone()) {
+                file_paths.push(norm);
+            }
+            continue;
+        }
+
+        if cleaned.contains("::")
+            || (cleaned.contains('.')
+                && cleaned.split('.').count() == 2
+                && cleaned
+                    .split('.')
+                    .all(|p| !p.is_empty() && p.chars().all(|c| c.is_alphanumeric() || c == '_')))
+        {
+            let q = cleaned.to_string();
+            if seen_qual.insert(q.clone()) {
+                qualified_symbols.push(q);
+            }
+            let (_, simple) = split_qualified(cleaned);
+            if simple.len() >= 2 && !is_stopword(simple) && seen_id.insert(simple.to_string()) {
+                identifiers.push(simple.to_string());
+            }
+            continue;
+        }
+
+        let valid_ident = cleaned
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        if !valid_ident {
+            continue;
+        }
+
+        if cleaned.len() >= 3
+            && (!is_stopword(cleaned) || looks_code_like(cleaned))
+            && seen_id.insert(cleaned.to_string())
+        {
+            identifiers.push(cleaned.to_string());
+        }
+    }
+
+    ExtractedCandidates {
+        file_paths,
+        qualified_symbols,
+        identifiers,
+    }
+}
+
+/// Approximate token count (conservative 4 chars/token heuristic).
+pub fn estimate_tokens(text: &str) -> usize {
+    text.chars().count().div_ceil(4)
+}
+
+/// Collect git commit recency timestamps (unix epoch seconds) per file when
+/// inside a git repository. Fails gracefully with an empty map.
+fn git_recency_map(root: &Path) -> HashMap<String, i64> {
+    let output = Command::new("git")
+        .args(["log", "-n", "200", "--name-only", "--format=__TS__%ct"])
+        .current_dir(root)
+        .output();
+    let Ok(output) = output else {
+        return HashMap::new();
+    };
+    if !output.status.success() {
+        return HashMap::new();
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut map: HashMap<String, i64> = HashMap::new();
+    let mut current_ts: i64 = 0;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(ts) = trimmed.strip_prefix("__TS__") {
+            current_ts = ts.parse::<i64>().unwrap_or(0);
+        } else if current_ts > 0 {
+            let norm = normalize_rel(trimmed);
+            map.entry(norm).or_insert(current_ts);
+        }
+    }
+    map
+}
+
+struct RuleSignals {
+    forbidden_symbols: HashSet<String>,
+    target_globs: Vec<globset::GlobMatcher>,
+}
+
+fn load_rule_signals(root: &Path) -> RuleSignals {
+    let mut forbidden_symbols = HashSet::new();
+    let mut target_globs = Vec::new();
+    if let Ok(loaded) = RulesConfig::load(root) {
+        for rule in &loaded.config.rules {
+            for sym in &rule.forbidden_symbols {
+                let (_, simple) = split_qualified(sym);
+                forbidden_symbols.insert(simple.to_ascii_lowercase());
+                forbidden_symbols.insert(sym.to_ascii_lowercase());
+            }
+            for pat in &rule.target_path {
+                let expanded = if pat.contains('*') || pat.contains('?') || pat.contains('[') {
+                    pat.clone()
+                } else {
+                    format!("{}/**", pat.trim_end_matches('/'))
+                };
+                if let Ok(glob) = GlobBuilder::new(&expanded).literal_separator(false).build() {
+                    target_globs.push(glob.compile_matcher());
+                }
+            }
+        }
+    }
+    RuleSignals {
+        forbidden_symbols,
+        target_globs,
+    }
+}
+
+struct CandidateRecord {
+    file: String,
+    symbol: String,
+    line_start: usize,
+    line_end: usize,
+    kind: String,
+    reasons: Vec<String>,
+    match_score: f64,
+    degree: usize,
+}
+
+fn record_key(file: &str, symbol: &str, line: usize) -> (String, String, usize) {
+    (file.to_string(), symbol.to_string(), line)
+}
+
+/// Build ranked, token-bounded task context from the structural graph.
+pub fn build_task_context(
+    root: &Path,
+    graph: &StructuralGraph,
+    task_description: &str,
+    scope: Option<&str>,
+    max_tokens: Option<usize>,
+) -> TaskContext {
+    let budget = max_tokens
+        .unwrap_or(DEFAULT_MAX_TOKENS)
+        .clamp(MIN_MAX_TOKENS, MAX_MAX_TOKENS);
+    let norm_scope = scope
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_rel);
+    let in_scope = |file: &str| {
+        norm_scope
+            .as_deref()
+            .is_none_or(|p| path_has_prefix(file, p))
+    };
+
+    let candidates = extract_candidates(task_description);
+    let recency = git_recency_map(root);
+    let newest_ts = recency.values().copied().max().unwrap_or(0);
+    let oldest_ts = recency.values().copied().min().unwrap_or(newest_ts);
+    let rule_signals = load_rule_signals(root);
+
+    // Precompute per-file in/out degree approximations for centrality scoring.
+    let mut file_in_degree: HashMap<String, usize> = HashMap::new();
+    let mut symbol_in_degree: HashMap<String, usize> = HashMap::new();
+    let mut symbol_out_degree: HashMap<String, usize> = HashMap::new();
+    for edge in graph.call_edges() {
+        *symbol_in_degree.entry(edge.callee.clone()).or_default() += 1;
+        *symbol_out_degree.entry(edge.caller.clone()).or_default() += 1;
+        *file_in_degree.entry(edge.from_file.to_string()).or_default() += 1;
+    }
+
+    let mut records: BTreeMap<(String, String, usize), CandidateRecord> = BTreeMap::new();
+    let mut matched_files: HashSet<String> = HashSet::new();
+    let mut matched_symbols: HashSet<String> = HashSet::new();
+    let mut upsert = |file: &str,
+                      symbol: &str,
+                      line_start: usize,
+                      line_end: usize,
+                      kind: &str,
+                      reason: String,
+                      score: f64,
+                      degree: usize| {
+        if !in_scope(file) {
+            return;
+        }
+        let key = record_key(file, symbol, line_start);
+        match records.get_mut(&key) {
+            Some(existing) => {
+                existing.match_score = existing.match_score.max(score);
+                existing.degree = existing.degree.max(degree);
+                if !existing.reasons.contains(&reason) {
+                    existing.reasons.push(reason);
+                }
+            }
+            None => {
+                records.insert(
+                    key,
+                    CandidateRecord {
+                        file: file.to_string(),
+                        symbol: symbol.to_string(),
+                        line_start,
+                        line_end: line_end.max(line_start),
+                        kind: kind.to_string(),
+                        reasons: vec![reason],
+                        match_score: score,
+                        degree,
+                    },
+                );
+            }
+        }
+    };
+
+    // 1. Direct file path matches.
+    for fp in &candidates.file_paths {
+        for path in graph.file_paths() {
+            if path == fp || path.ends_with(&format!("/{fp}")) || path_has_prefix(path, fp) {
+                matched_files.insert(path.to_string());
+                if let Some(indexed) = graph.file(path) {
+                    let deg = *file_in_degree.get(path).unwrap_or(&0);
+                    if indexed.facts.symbols.is_empty() {
+                        upsert(
+                            path,
+                            "<module>",
+                            1,
+                            1,
+                            "module",
+                            format!("file matched `{fp}`"),
+                            0.75,
+                            deg,
+                        );
+                    }
+                    for sym in indexed.facts.symbols.iter().take(12) {
+                        let q = sym.qualified_name();
+                        let sdeg = *symbol_in_degree.get(&sym.name).unwrap_or(&0)
+                            + *symbol_out_degree.get(&q).unwrap_or(&0);
+                        upsert(
+                            path,
+                            &q,
+                            sym.line,
+                            sym.end_line,
+                            sym.kind.as_str(),
+                            format!("defined in matched file `{fp}`"),
+                            0.78,
+                            sdeg,
+                        );
+                        matched_symbols.insert(q);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Qualified symbol matches (highest lexical confidence).
+    for qsym in &candidates.qualified_symbols {
+        for sym in graph.definitions(qsym) {
+            let q = sym.qualified_name();
+            let sdeg = *symbol_in_degree.get(&sym.name).unwrap_or(&0)
+                + *symbol_out_degree.get(&q).unwrap_or(&0);
+            upsert(
+                &sym.file,
+                &q,
+                sym.line,
+                sym.end_line,
+                sym.kind.as_str(),
+                format!("exact qualified match for `{qsym}`"),
+                1.0,
+                sdeg,
+            );
+            matched_symbols.insert(q);
+            matched_files.insert(sym.file.to_string());
+        }
+    }
+
+    // 3. Identifier matches via ranked symbol search.
+    let mut seed_symbols: Vec<String> = matched_symbols.iter().cloned().collect();
+    for ident in &candidates.identifiers {
+        let hits = graph.find_symbols(&SymbolQuery {
+            text: ident,
+            kind: None,
+            exported_only: false,
+            path_prefix: norm_scope.as_deref(),
+            limit: 6,
+        });
+        for (sym, raw_score) in hits {
+            // Only accept reasonably strong matches (avoid noisy 1-letter subsequence hits).
+            let exact = sym.name.eq_ignore_ascii_case(ident);
+            let is_substr = sym
+                .name
+                .to_ascii_lowercase()
+                .contains(&ident.to_ascii_lowercase());
+            if !exact && !is_substr && raw_score < 60 {
+                continue;
+            }
+            let q = sym.qualified_name();
+            let score = if exact {
+                0.95
+            } else if is_substr {
+                0.68
+            } else {
+                0.45
+            };
+            let sdeg = *symbol_in_degree.get(&sym.name).unwrap_or(&0)
+                + *symbol_out_degree.get(&q).unwrap_or(&0);
+            let reason = if exact {
+                format!("definition matching `{ident}`")
+            } else {
+                format!("symbol matching `{ident}`")
+            };
+            upsert(
+                &sym.file,
+                &q,
+                sym.line,
+                sym.end_line,
+                sym.kind.as_str(),
+                reason,
+                score,
+                sdeg,
+            );
+            if exact || is_substr {
+                seed_symbols.push(q.clone());
+                matched_symbols.insert(q);
+                matched_files.insert(sym.file.to_string());
+            }
+        }
+    }
+
+    // Also include files matching identifier substrings when few symbols matched.
+    if matched_files.is_empty() {
+        for ident in &candidates.identifiers {
+            let needle = ident.to_ascii_lowercase();
+            for path in graph.file_paths() {
+                if !in_scope(path) {
+                    continue;
+                }
+                if path.to_ascii_lowercase().contains(&needle) {
+                    matched_files.insert(path.to_string());
+                    if let Some(indexed) = graph.file(path) {
+                        for sym in indexed.facts.symbols.iter().take(6) {
+                            let q = sym.qualified_name();
+                            let sdeg = *symbol_in_degree.get(&sym.name).unwrap_or(&0)
+                                + *symbol_out_degree.get(&q).unwrap_or(&0);
+                            upsert(
+                                path,
+                                &q,
+                                sym.line,
+                                sym.end_line,
+                                sym.kind.as_str(),
+                                format!("file path matches `{ident}`"),
+                                0.58,
+                                sdeg,
+                            );
+                            seed_symbols.push(q);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Expand callers, callees, and importers of seed symbols/files.
+    seed_symbols.sort();
+    seed_symbols.dedup();
+    seed_symbols.truncate(16);
+
+    for sym_name in &seed_symbols {
+        for (edge, _) in graph.find_callers(sym_name).into_iter().take(10) {
+            let sdeg = *symbol_in_degree.get(&edge.caller).unwrap_or(&0)
+                + *symbol_out_degree.get(&edge.caller).unwrap_or(&0);
+            upsert(
+                &edge.from_file,
+                &edge.caller,
+                edge.line,
+                edge.line,
+                "caller",
+                format!("calls `{sym_name}`"),
+                0.62,
+                sdeg,
+            );
+        }
+        for edge in graph.find_callees(sym_name, None).into_iter().take(8) {
+            let sdeg = *symbol_in_degree.get(&edge.callee).unwrap_or(&0);
+            upsert(
+                &edge.from_file,
+                &edge.callee,
+                edge.line,
+                edge.line,
+                "callee",
+                format!("called by `{sym_name}`"),
+                0.50,
+                sdeg,
+            );
+        }
+    }
+
+    let seed_files: Vec<String> = matched_files.iter().take(10).cloned().collect();
+    for file in &seed_files {
+        for hit in graph.find_importers(file).into_iter().take(8) {
+            let deg = *file_in_degree.get(&*hit.import.from_file).unwrap_or(&0);
+            upsert(
+                &hit.import.from_file,
+                "<module>",
+                hit.import.line,
+                hit.import.line,
+                "importer",
+                format!("imports `{file}`"),
+                0.48,
+                deg,
+            );
+        }
+    }
+
+    // 5. Fallback: when lexical extraction yields nothing (e.g. generic task),
+    //    surface top-degree symbols in scope so the agent still gets a starting map.
+    drop(upsert);
+    if records.is_empty() {
+        let mut fallback: Vec<&Symbol> = graph
+            .symbols()
+            .filter(|s| in_scope(&s.file) && s.exported)
+            .collect();
+        fallback.sort_by(|a, b| {
+            let da = *symbol_in_degree.get(&a.name).unwrap_or(&0)
+                + *symbol_out_degree.get(&a.qualified_name()).unwrap_or(&0);
+            let db = *symbol_in_degree.get(&b.name).unwrap_or(&0)
+                + *symbol_out_degree.get(&b.qualified_name()).unwrap_or(&0);
+            db.cmp(&da)
+                .then_with(|| a.file.cmp(&b.file))
+                .then_with(|| a.line.cmp(&b.line))
+        });
+        for sym in fallback.into_iter().take(10) {
+            let q = sym.qualified_name();
+            let sdeg = *symbol_in_degree.get(&sym.name).unwrap_or(&0)
+                + *symbol_out_degree.get(&q).unwrap_or(&0);
+            let key = record_key(&sym.file, &q, sym.line);
+            records.entry(key).or_insert_with(|| CandidateRecord {
+                file: sym.file.to_string(),
+                symbol: q,
+                line_start: sym.line,
+                line_end: sym.end_line.max(sym.line),
+                kind: sym.kind.as_str().to_string(),
+                reasons: vec!["high-centrality exported symbol in scope".to_string()],
+                match_score: 0.35,
+                degree: sdeg,
+            });
+        }
+    }
+
+    // 6. Compute composite relevance score:
+    //    lexical match (0.55) + centrality (0.20) + git recency (0.10) + rule proximity (0.15)
+    let max_degree = records.values().map(|r| r.degree).max().unwrap_or(1).max(1) as f64;
+    let mut entries: Vec<ContextEntry> = records
+        .into_values()
+        .map(|rec| {
+            let centrality = (rec.degree as f64 / max_degree).min(1.0);
+            let recency_score = match recency.get(&rec.file) {
+                Some(&ts) if newest_ts > oldest_ts => {
+                    ((ts - oldest_ts) as f64 / (newest_ts - oldest_ts) as f64).clamp(0.0, 1.0)
+                }
+                Some(_) => 0.5,
+                None => 0.0,
+            };
+            let (_, simple) = split_qualified(&rec.symbol);
+            let rule_sym_hit = rule_signals
+                .forbidden_symbols
+                .contains(&simple.to_ascii_lowercase())
+                || rule_signals
+                    .forbidden_symbols
+                    .contains(&rec.symbol.to_ascii_lowercase());
+            let rule_file_hit = rule_signals
+                .target_globs
+                .iter()
+                .any(|m| m.is_match(&rec.file));
+            let rule_score = if rule_sym_hit {
+                1.0
+            } else if rule_file_hit {
+                0.6
+            } else {
+                0.0
+            };
+
+            let mut reasons = rec.reasons;
+            if rule_sym_hit {
+                reasons.push("referenced in architectural rules".into());
+            } else if rule_file_hit {
+                reasons.push("covered by architectural rule".into());
+            }
+
+            let composite = (rec.match_score * 0.55
+                + centrality * 0.20
+                + recency_score * 0.10
+                + rule_score * 0.15)
+                .clamp(0.0, 1.0);
+            let rounded = (composite * 100.0).round() / 100.0;
+
+            ContextEntry {
+                file: rec.file,
+                symbol: rec.symbol,
+                line_range: [rec.line_start, rec.line_end],
+                kind: rec.kind,
+                rationale: reasons.join("; "),
+                relevance_score: rounded,
+            }
+        })
+        .collect();
+
+    entries.sort_by(|a, b| {
+        b.relevance_score
+            .partial_cmp(&a.relevance_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.file.cmp(&b.file))
+            .then_with(|| a.line_range[0].cmp(&b.line_range[0]))
+    });
+
+    // Suggested follow-up tools based on what was found.
+    let mut suggested_next_tools = Vec::new();
+    if let Some(first) = entries.first() {
+        if first.symbol != "<module>" {
+            suggested_next_tools.push("find_impact".to_string());
+        }
+        suggested_next_tools.push("get_symbol_outline".to_string());
+    }
+    if entries
+        .iter()
+        .any(|e| e.rationale.contains("architectural rule"))
+    {
+        suggested_next_tools.push("eval_plan".to_string());
+    } else {
+        suggested_next_tools.push("search_decisions".to_string());
+    }
+    if !suggested_next_tools.contains(&"eval_plan".to_string()) {
+        suggested_next_tools.push("eval_plan".to_string());
+    }
+
+    let total_candidates = entries.len();
+    let distinct_files: HashSet<&str> = entries.iter().map(|e| e.file.as_str()).collect();
+    let base_summary = format!(
+        "Found {total_candidates} relevant symbol(s) across {} file(s) for task context (candidates: {} files, {} symbols).",
+        distinct_files.len(),
+        candidates.file_paths.len(),
+        candidates.identifiers.len() + candidates.qualified_symbols.len(),
+    );
+
+    let mut payload = TaskContext {
+        summary: base_summary,
+        entries,
+        suggested_next_tools,
+        truncated: false,
+    };
+
+    // Enforce max_tokens by dropping lowest-ranked entries from the tail.
+    let current_tokens = |p: &TaskContext| {
+        serde_json::to_string(p)
+            .map(|s| estimate_tokens(&s))
+            .unwrap_or(0)
+    };
+    while !payload.entries.is_empty() && current_tokens(&payload) > budget {
+        payload.entries.pop();
+        payload.truncated = true;
+    }
+    if payload.truncated {
+        let kept_files: HashSet<&str> = payload.entries.iter().map(|e| e.file.as_str()).collect();
+        payload.summary = format!(
+            "Showing top {} of {total_candidates} relevant symbol(s) across {} file(s) (truncated to fit ~{budget} tokens).",
+            payload.entries.len(),
+            kept_files.len(),
+        );
+    }
+
+    payload
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scan::scan_repo;
+    use tempfile::TempDir;
+
+    #[test]
+    fn extract_candidates_finds_paths_qualified_and_identifiers() {
+        let c = extract_candidates(
+            "Update Store::open and processPayment in src/payments/service.ts to handle retry_limit",
+        );
+        assert!(c.file_paths.contains(&"src/payments/service.ts".to_string()));
+        assert!(c.qualified_symbols.contains(&"Store::open".to_string()));
+        assert!(c.identifiers.contains(&"processPayment".to_string()));
+        assert!(c.identifiers.contains(&"retry_limit".to_string()));
+        assert!(c.identifiers.contains(&"open".to_string()));
+    }
+
+    #[test]
+    fn task_context_ranks_affected_symbols_and_respects_max_tokens() {
+        let dir = TempDir::new().unwrap();
+        let write = |rel: &str, content: &str| {
+            let p = dir.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, content).unwrap();
+        };
+        write(
+            "src/auth.rs",
+            "pub fn validate_token(tok: &str) -> bool { check_sig(tok) }\nfn check_sig(_t: &str) -> bool { true }\n",
+        );
+        write(
+            "src/handler.rs",
+            "use crate::auth::validate_token;\npub fn login(tok: &str) -> bool { validate_token(tok) }\n",
+        );
+        write(
+            "src/unrelated.rs",
+            "pub fn format_date() {}\npub fn render_banner() {}\npub fn parse_csv() {}\n",
+        );
+        write(
+            ".architectural-rules.json",
+            r#"{"rules":[{"id":"auth-guard","target_path":"src/handler.rs","forbidden_symbols":["raw_sql"],"severity":"error","message":"no raw sql"}]}"#,
+        );
+
+        let (graph, _) = scan_repo(dir.path());
+        let ctx = build_task_context(
+            dir.path(),
+            &graph,
+            "Change validate_token to support expiry",
+            None,
+            Some(2000),
+        );
+        assert!(!ctx.entries.is_empty());
+        let names: Vec<&str> = ctx.entries.iter().map(|e| e.symbol.as_str()).collect();
+        assert!(names.contains(&"validate_token"), "missing validate_token: {names:?}");
+        assert!(names.contains(&"login"), "missing caller login: {names:?}");
+        assert!(
+            !names.contains(&"render_banner"),
+            "unrelated symbol should not appear: {names:?}"
+        );
+
+        let small = build_task_context(
+            dir.path(),
+            &graph,
+            "Change validate_token to support expiry",
+            None,
+            Some(120),
+        );
+        assert!(small.truncated || small.entries.len() < ctx.entries.len());
+        let full_len = serde_json::to_string(&ctx).unwrap().len();
+        let small_len = serde_json::to_string(&small).unwrap().len();
+        assert!(small_len < full_len, "expected smaller output: {small_len} vs {full_len}");
+    }
+}

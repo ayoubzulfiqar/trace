@@ -649,6 +649,15 @@ static TOOLS: &[ToolSpec] = &[
         handler: tool_repo_overview,
     },
     ToolSpec {
+        name: "get_task_context",
+        title: "Task context",
+        description: "One-shot discovery tool: extract candidate symbols/paths from a task description, query definitions/callers/callees/importers, rank by centrality, git recency, and architectural rules, and return a compact token-bounded payload.",
+        read_only: true,
+        idempotent: true,
+        schema: schema_get_task_context,
+        handler: tool_get_task_context,
+    },
+    ToolSpec {
         name: "eval_plan",
         title: "Evaluate change plan",
         description: "Check files you intend to create or modify against the project's architectural rules (.architectural-rules.json/.yaml or trace.toml). Pass paths, or {path, content} objects to check proposed content. Returns violations and whether the plan is allowed.",
@@ -968,6 +977,18 @@ fn schema_repo_overview() -> Value {
         "properties": {
             "max_dirs": limit_prop(20, 100),
         },
+    })
+}
+
+fn schema_get_task_context() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "task_description": { "type": "string", "description": "Natural-language description of the task, naming relevant files, symbols, or behaviors" },
+            "scope": { "type": "string", "description": "Optional path prefix restricting results to a directory or file" },
+            "max_tokens": { "type": "integer", "minimum": 64, "maximum": 32000, "default": 2000, "description": "Approximate token budget for the returned JSON payload" },
+        },
+        "required": ["task_description"],
     })
 }
 
@@ -1446,6 +1467,36 @@ fn tool_repo_overview(s: &Server, _: &Session, a: &Args) -> ToolResult {
     serde_json::to_value(overview).map_err(|e| e.to_string())
 }
 
+fn tool_get_task_context(s: &Server, _: &Session, a: &Args) -> ToolResult {
+    let task_description = a.required_str("task_description")?;
+    let scope = a.opt_str("scope")?;
+    let max_tokens = match a.get("max_tokens") {
+        None => None,
+        Some(Value::Number(n)) => {
+            let v = n
+                .as_u64()
+                .ok_or("argument 'max_tokens' must be a positive integer")?;
+            if v < crate::task_context::MIN_MAX_TOKENS as u64 {
+                return Err(format!(
+                    "argument 'max_tokens' must be at least {}",
+                    crate::task_context::MIN_MAX_TOKENS
+                ));
+            }
+            Some((v as usize).min(crate::task_context::MAX_MAX_TOKENS))
+        }
+        Some(_) => return Err("argument 'max_tokens' must be an integer".into()),
+    };
+    let graph = s.graph()?;
+    let ctx = crate::task_context::build_task_context(
+        &s.root,
+        &graph,
+        task_description,
+        scope,
+        max_tokens,
+    );
+    serde_json::to_value(ctx).map_err(|e| e.to_string())
+}
+
 fn list_resources() -> Vec<Value> {
     vec![
         json!({
@@ -1564,6 +1615,11 @@ fn list_prompts() -> Vec<Value> {
             "description": "Audit repo overview, circular imports, and architectural rules",
             "arguments": [],
         }),
+        json!({
+            "name": "explain_task_context",
+            "description": "How to interpret and act on get_task_context output before editing code",
+            "arguments": [{ "name": "task_description", "description": "Optional task description to pass to get_task_context", "required": false }],
+        }),
     ]
 }
 
@@ -1604,6 +1660,23 @@ fn get_prompt(name: &str, args: Option<&Map<String, Value>>) -> Result<Value, Rp
         "architecture-audit" => {
             "Call `get_repo_overview`, `find_cycles`, and `list_rules` to audit module boundaries, circular imports, and architectural invariants."
                 .to_string()
+        }
+        "explain_task_context" => {
+            let task = args
+                .and_then(|a| a.get("task_description"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty());
+            let call_hint = match task {
+                Some(t) => format!("Call `get_task_context` with `{{\"task_description\": \"{t}\"}}` first."),
+                None => "Call `get_task_context` with your `task_description` (and optional `scope` / `max_tokens`) first.".to_string(),
+            };
+            format!(
+                "{call_hint} Use the returned `entries` sorted by `relevance_score` as your starting map: \
+                 read `line_range` only for high-scoring definitions and callers instead of scanning whole files. \
+                 Pay attention to entries whose `rationale` mentions architectural rules. \
+                 If `truncated` is `true`, narrow `scope` or re-run with a larger `max_tokens`. \
+                 Follow `suggested_next_tools` (typically `find_impact`, `get_symbol_outline`, `search_decisions`, and `eval_plan`) before editing."
+            )
         }
         _ => {
             return Err(RpcError::new(
@@ -3428,7 +3501,7 @@ mod tests {
             json!({"jsonrpc":"2.0","id":12,"method":"prompts/list"}),
         )
         .unwrap();
-        assert_eq!(plist["result"]["prompts"].as_array().unwrap().len(), 3);
+        assert_eq!(plist["result"]["prompts"].as_array().unwrap().len(), 4);
         let pget = rpc(
             &server,
             &mut session,

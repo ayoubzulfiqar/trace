@@ -10,7 +10,7 @@ Every tool returns JSON. Paths are relative to the project root (absolute paths 
 
 | Group | Tools |
 |---|---|
-| [1. Code structure](#1-code-structure) | `get_symbol_outline`, `find_symbol`, `find_callers`, `find_callees`, `get_imports`, `find_importers`, `list_routes`, `find_impact`, `find_cycles`, `get_repo_overview` |
+| [1. Code structure](#1-code-structure) | `get_symbol_outline`, `find_symbol`, `find_callers`, `find_callees`, `get_imports`, `find_importers`, `list_routes`, `find_impact`, `find_cycles`, `get_repo_overview`, `get_task_context` |
 | [2. Guardrails](#2-guardrails) | `eval_plan`, `list_rules` |
 | [3. Decisions](#3-decisions) | `search_decisions`, `record_decision` |
 | [4. Session memory & checkpoints](#4-session-memory) | `trace_checkpoint`, `record_session`, `get_recent_history`, `get_file_history` |
