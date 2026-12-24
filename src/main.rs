@@ -218,6 +218,24 @@ enum Commands {
         #[command(subcommand)]
         action: UsefulnessAction,
     },
+    /// Run the built-in discovery benchmark on the default fixture or a custom repo
+    Bench {
+        /// Optional path to a repo containing `.trace/bench_tasks.json`
+        #[arg(long)]
+        fixture: Option<PathBuf>,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Audit agent configuration files (CLAUDE.md, AGENTS.md, .cursorrules, opencode.json, ...)
+    AuditConfig {
+        /// Project root (default: discovered from the current directory)
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
     /// Print a shell completion script (bash, zsh, fish, elvish, powershell)
     Completions {
         /// Target shell
@@ -564,6 +582,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 return usefulness_reset_cmd(resolve_root(root)?, json)
             }
         },
+        Commands::Bench { fixture, json } => return bench_cmd(fixture, json),
+        Commands::AuditConfig { root, json } => {
+            return audit_config_cmd(resolve_root(root)?, json)
+        }
         Commands::Completions { shell } => {
             clap_complete::generate(shell, &mut Cli::command(), "trace", &mut std::io::stdout());
         }
@@ -1303,6 +1325,65 @@ fn usefulness_reset_cmd(root: PathBuf, as_json: bool) -> Result<ExitCode> {
         println!("{}", serde_json::to_string_pretty(&json!({ "deleted": deleted }))?);
     } else {
         println!("Cleared {deleted} usefulness record(s).");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn bench_cmd(fixture: Option<PathBuf>, as_json: bool) -> Result<ExitCode> {
+    let report = trace::dx::run_bench(fixture.as_deref()).map_err(anyhow::Error::msg)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!(
+        "trace bench — fixture: {} ({} tasks)",
+        report.fixture, report.tasks
+    );
+    println!(
+        "{:<28} {:>6} {:>9} {:>9}",
+        "Task", "Recall", "MCP(ctx)", "MCP(ind)"
+    );
+    println!("{}", "-".repeat(56));
+    for r in &report.rows {
+        println!(
+            "{:<28} {:>6} {:>9} {:>9}",
+            r.task,
+            format!("{}/{}", r.recall_hits, r.recall_total),
+            r.mcp_ctx_tokens,
+            r.mcp_ind_tokens
+        );
+    }
+    println!("{}", "-".repeat(56));
+    println!(
+        "Recall: {}/{} ({:.1}%), MCP tokens: {} -> {} (max {}/call)",
+        report.recall_hits,
+        report.recall_total,
+        report.recall_pct,
+        report.mcp_ind_tokens,
+        report.mcp_ctx_tokens,
+        report.max_mcp_ctx_tokens
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn audit_config_cmd(root: PathBuf, as_json: bool) -> Result<ExitCode> {
+    let findings = trace::dx::audit_config(&root);
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "total": findings.len(),
+                "findings": findings,
+            }))?
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    if findings.is_empty() {
+        println!("No agent-config drift issues found.");
+        return Ok(ExitCode::SUCCESS);
+    }
+    for f in &findings {
+        println!("[{}] {}: {} — {}", f.severity, f.file, f.issue, f.suggestion);
     }
     Ok(ExitCode::SUCCESS)
 }

@@ -542,6 +542,7 @@ impl Server {
     }
 
     fn call_tool(&self, tool: &ToolSpec, session: &Session, args: &Map<String, Value>) -> Value {
+        let start = Instant::now();
         let outcome = match &self.blocked {
             Some(reason) => Err(reason.clone()),
             None => catch_unwind(AssertUnwindSafe(|| {
@@ -556,10 +557,21 @@ impl Server {
                 Err(format!("internal error in {}: {msg}", tool.name))
             }),
         };
+        let latency_ms = start.elapsed().as_millis() as i64;
+        let args_json = serde_json::to_string(args).unwrap_or_default();
         match outcome {
             Ok(value) => {
+                let text = value.to_string();
+                crate::dx::record_telemetry(
+                    &self.root,
+                    tool.name,
+                    &args_json,
+                    latency_ms,
+                    crate::task_context::estimate_tokens(&text),
+                    false,
+                );
                 let mut result = json!({
-                    "content": [{ "type": "text", "text": value.to_string() }],
+                    "content": [{ "type": "text", "text": text }],
                     "isError": false,
                 });
                 if session.at_least("2025-06-18") && value.is_object() {
@@ -567,10 +579,20 @@ impl Server {
                 }
                 result
             }
-            Err(message) => json!({
-                "content": [{ "type": "text", "text": message }],
-                "isError": true,
-            }),
+            Err(message) => {
+                crate::dx::record_telemetry(
+                    &self.root,
+                    tool.name,
+                    &args_json,
+                    latency_ms,
+                    crate::task_context::estimate_tokens(&message),
+                    true,
+                );
+                json!({
+                    "content": [{ "type": "text", "text": message }],
+                    "isError": true,
+                })
+            }
         }
     }
 }
@@ -820,6 +842,24 @@ static TOOLS: &[ToolSpec] = &[
         idempotent: true,
         schema: schema_compare_branches,
         handler: tool_compare_branches,
+    },
+    ToolSpec {
+        name: "audit_config",
+        title: "Audit agent configs",
+        description: "Scan CLAUDE.md, AGENTS.md, .cursorrules, .cursor/rules/, .aider.conf.yml, and opencode.json for dead paths, oversized configs, unknown MCP tool names, and duplicate instructions.",
+        read_only: true,
+        idempotent: true,
+        schema: schema_empty,
+        handler: tool_audit_config,
+    },
+    ToolSpec {
+        name: "analyze_perf",
+        title: "Analyze local MCP telemetry",
+        description: "Return per-tool p50/p95/max latency and error rate, or the slowest N recent queries. Requires `[telemetry] enabled = true`.",
+        read_only: true,
+        idempotent: true,
+        schema: schema_analyze_perf,
+        handler: tool_analyze_perf,
     },
     ToolSpec {
         name: "eval_plan",
@@ -1257,6 +1297,15 @@ fn schema_compare_branches() -> Value {
             "head": { "type": "string", "description": "Head git branch or ref (e.g. feature/auth)" },
         },
         "required": ["base", "head"],
+    })
+}
+
+fn schema_analyze_perf() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "slowest": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Return the N slowest recent queries instead of per-tool percentiles" },
+        },
     })
 }
 
@@ -1898,6 +1947,19 @@ fn tool_compare_branches(s: &Server, _: &Session, a: &Args) -> ToolResult {
     let graph = s.graph()?;
     let diff = crate::risk::compare_branches(&s.root, &graph, base, head)?;
     serde_json::to_value(diff).map_err(|e| e.to_string())
+}
+
+fn tool_audit_config(s: &Server, _: &Session, _: &Args) -> ToolResult {
+    let findings = crate::dx::audit_config(&s.root);
+    Ok(json!({ "total": findings.len(), "findings": findings }))
+}
+
+fn tool_analyze_perf(s: &Server, _: &Session, a: &Args) -> ToolResult {
+    let slowest = match a.get("slowest") {
+        None => None,
+        Some(_) => Some(a.limit("slowest", 10, 100)?),
+    };
+    crate::dx::analyze_perf(&s.root, slowest)
 }
 
 fn list_resources() -> Vec<Value> {

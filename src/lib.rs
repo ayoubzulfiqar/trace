@@ -25,6 +25,7 @@ pub mod adr;
 pub mod checkpoint;
 pub mod config;
 pub mod daemon;
+pub mod dx;
 pub mod guardrails;
 pub mod humanize;
 pub mod infra;
