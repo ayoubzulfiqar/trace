@@ -198,3 +198,83 @@ pub fn generate_pdf() {}
     assert!(prompt_text.contains("get_task_context"));
     assert!(prompt_text.contains("relevance_score"));
 }
+
+#[test]
+fn get_task_context_is_deterministic_across_five_runs() {
+    let dir = TempDir::new().unwrap();
+    let write = |rel: &str, content: &str| {
+        let path = dir.path().join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    };
+    write(
+        "src/a.rs",
+        "pub fn alpha() { beta(); }\npub fn beta() { gamma(); }\npub fn gamma() {}\n",
+    );
+    write("src/b.rs", "use crate::a::alpha;\npub fn entry() { alpha(); }\n");
+    write("src/c.rs", "use crate::a::beta;\npub fn alt() { beta(); }\n");
+
+    let server = Server::new(dir.path().to_path_buf());
+    let mut session = init(&server);
+    let (baseline, err) = call_tool(
+        &server,
+        &mut session,
+        "get_task_context",
+        json!({ "task_description": "Refactor beta and alpha call sites" }),
+    );
+    assert!(!err, "{baseline}");
+    assert!(!baseline["entries"].as_array().unwrap().is_empty());
+
+    for run in 1..5 {
+        let (next, err) = call_tool(
+            &server,
+            &mut session,
+            "get_task_context",
+            json!({ "task_description": "Refactor beta and alpha call sites" }),
+        );
+        assert!(!err, "run {run}: {next}");
+        assert_eq!(next["entries"], baseline["entries"], "entry order drifted on run {run}");
+        assert_eq!(next, baseline, "payload drifted on run {run}");
+    }
+}
+
+#[test]
+fn get_task_context_works_without_git_directory() {
+    let dir = TempDir::new().unwrap();
+    assert!(!dir.path().join(".git").exists());
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("src/pricing.rs"),
+        "pub fn compute_discount(amount: u64) -> u64 { amount / 10 }\npub fn apply_tax(v: u64) -> u64 { v }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("src/checkout.rs"),
+        "use crate::pricing::compute_discount;\npub fn finalize(total: u64) -> u64 { total - compute_discount(total) }\n",
+    )
+    .unwrap();
+
+    let server = Server::new(dir.path().to_path_buf());
+    let mut session = init(&server);
+    let (ctx, err) = call_tool(
+        &server,
+        &mut session,
+        "get_task_context",
+        json!({ "task_description": "Fix compute_discount rounding" }),
+    );
+    assert!(!err, "{ctx}");
+    let entries = ctx["entries"].as_array().unwrap();
+    assert!(!entries.is_empty());
+    let syms: Vec<&str> = entries
+        .iter()
+        .filter_map(|e| e["symbol"].as_str())
+        .collect();
+    assert!(syms.contains(&"compute_discount"), "{syms:?}");
+    assert!(syms.contains(&"finalize"), "{syms:?}");
+    // Verify scores are valid finite numbers sorted descending (recency contributed 0).
+    for pair in entries.windows(2) {
+        let a = pair[0]["relevance_score"].as_f64().unwrap();
+        let b = pair[1]["relevance_score"].as_f64().unwrap();
+        assert!(a >= b, "entries not sorted by relevance_score: {a} < {b}");
+    }
+}

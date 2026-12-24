@@ -749,6 +749,7 @@ pub fn build_task_context(
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.file.cmp(&b.file))
             .then_with(|| a.line_range[0].cmp(&b.line_range[0]))
+            .then_with(|| a.symbol.cmp(&b.symbol))
     });
 
     // Suggested follow-up tools based on what was found.
