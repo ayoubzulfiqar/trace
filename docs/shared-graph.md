@@ -35,6 +35,16 @@ auth_token = "..."
 
 While connected, `trace` opens `snapshot.sqlite` **read-only** (`SQLITE_OPEN_READ_ONLY`) to serve queries such as `get_task_context` without running a local re-index. If the snapshot is missing, fails token validation, or exceeds `max_staleness_secs`, `trace` logs a warning and falls back cleanly to local indexing.
 
+### Staleness threshold
+
+- **Default:** `3600` seconds (1 hour).
+- **How staleness is checked:** `(now_ms - manifest.timestamp_ms) > max_staleness_secs * 1000`.
+- **How to configure it:** pass `--max-staleness-secs <seconds>` to `trace connect`, or edit `max_staleness_secs` under `[shared_graph]` in `.trace/config.toml`.
+
+### Tool availability in connected mode
+
+Single-repo structural queries (`get_task_context`, `find_symbol`, `find_callers`, `find_callees`, `get_symbol_outline`, `get_imports`, `find_importers`, `find_impact`, `find_cycles`, `list_routes`, `get_repo_overview`) are served read-only from `snapshot.sqlite`. Cross-repo topology tools (`list_projects`, `find_cross_repo_callers`, `get_cross_repo_impact`) require a local daemon with `.trace/topology.sqlite` and return an explicit error while connected.
+
 ### Disconnect (revert to local-only)
 
 ```bash

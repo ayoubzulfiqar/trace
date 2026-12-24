@@ -46,7 +46,11 @@ During `trace topology scan`, `trace` inspects project manifests to link cross-p
 - `Cargo.toml` (`path` dependencies and matching crate names)
 - `pyproject.toml` (`[project].dependencies`)
 
-Manifest-derived edges carry `confidence = "manifest_only"` until confirmed by call-site data.
+Manifest-derived dependency edges carry `confidence = "manifest_only"` and `resolution_tier = "manifest_only"`. This means the edge reflects a package-level dependency declared in a manifest (`package.json`, `go.mod`, `Cargo.toml`, `pyproject.toml`), **not** a compiler-verified symbol resolution:
+
+- A `manifest_only` edge tells you project A declares a dependency on project B, so downstream impact conservatively propagates to A.
+- Cross-repo call sites reported by `find_cross_repo_callers` and `get_cross_repo_impact` use `confidence = "manifest_linked"` when the calling project declares a manifest dependency on the defining project, while keeping the underlying edge's `resolution_tier` (currently `tree_sitter`).
+- Treat `manifest_only` and `manifest_linked` results as high-signal leads rather than compiler-proven guarantees (for example, re-exports, dynamic dispatch, or duplicate symbol names across packages are not disambiguated).
 
 ## MCP tools
 

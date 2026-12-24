@@ -25,6 +25,14 @@ All notable changes to trace are documented here. The format follows [Keep a Cha
 - **Phase 5 — Shared team graph mode (experimental, opt-in):**
   - Added `trace publish`, `trace connect <location>`, and `trace disconnect` (`src/shared_graph.rs`) using portable SQLite snapshots (`VACUUM INTO`) + `manifest.json`, read-only serving (`SQLITE_OPEN_READ_ONLY`), shared-token auth check, and staleness fallback to local indexing.
   - Added `docs/shared-graph.md` and `tests/shared_graph.rs`.
+- **Follow-up — benchmark validation & integration hardening:**
+  - Replaced `scripts/bench_discovery.sh` with a 6-package, 16-file (2,739 LOC), 20-task harness reporting ground-truth recall, MCP payload tokens, and simulated agent total turn tokens (including follow-up `Read` calls). Measured baseline: recall `37/63` (`58.7%`), MCP tokens `23,531 -> 42,408` (`-80.2%`), agent total tokens `83,530 -> 76,543` (`+8.4%` reduction), exposing that same-file helper symbols currently crowd out cross-package callers under the 2,000-token budget.
+  - Confirmed and tested idempotent replace-per-language SCIP ingest (`DELETE ... WHERE language = ?` inside transaction) and documented that SCIP ingest is manual-only (daemon does not auto-run external indexers).
+  - Propagated `resolution_tier` additively into `get_task_context` edge entries and `get_cross_repo_impact` `dependency_edges`.
+  - Integrated `get_task_context` with `.trace/topology.sqlite` when `[topology] enabled = true` (including cross-repo definitions, callers, and `get_cross_repo_impact` hint).
+  - Made topology tools return an explicit local-daemon-required error in shared-graph connected mode.
+  - Added deterministic tie-breaking plus 5-run determinism and non-git fallback tests in `tests/task_context.rs`.
+  - Documented staleness threshold (`max_staleness_secs`, default `3600`s) in `docs/shared-graph.md`, `manifest_only` confidence semantics in `docs/topology.md`, and connected-mode tool availability in `docs/tools.md`.
 
 ## [2.9.0] — 2026-12-05
 

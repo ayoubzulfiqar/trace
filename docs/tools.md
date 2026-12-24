@@ -246,6 +246,13 @@ Pair with the built-in MCP prompt `explain_task_context`.
 
 Requires `[topology] enabled = true` in `.trace/config.toml`, `.trace/topology.json`, and a scanned `.trace/topology.sqlite` (see [docs/topology.md](topology.md)).
 
+### Tool availability in shared-graph connected mode
+
+When connected to a published read-only snapshot via `trace connect`:
+
+- **Available (read-only from `snapshot.sqlite`):** `get_task_context`, `get_symbol_outline`, `find_symbol`, `find_callers`, `find_callees`, `get_imports`, `find_importers`, `list_routes`, `find_impact`, `find_cycles`, `get_repo_overview`.
+- **Not available in connected mode (require local daemon + `.trace/topology.sqlite`):** `list_projects`, `find_cross_repo_callers`, `get_cross_repo_impact` — these return an explicit error instructing you to run `trace disconnect`.
+
 ### `list_projects`
 
 No arguments. Lists all registered projects with root markers, existence, file/symbol counts, and index freshness.
