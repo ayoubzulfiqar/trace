@@ -326,8 +326,18 @@ impl Server {
                 eprintln!("trace: could not compact the index cache: {e}");
             }
         }
+        let changed_files: Vec<String> = changes
+            .upserts
+            .iter()
+            .map(|(rel, _)| rel.clone())
+            .collect();
         let stats = changes.stats.clone();
         changes.apply(&mut write(&self.graph));
+        if crate::config::TraceConfig::load(&self.root).is_ok_and(|c| c.guardrails.pre_edit_gate) {
+            for rel in &changed_files {
+                let _ = crate::guardrails::evaluate_edit(&self.root, rel, None);
+            }
+        }
         if crate::config::TraceConfig::load(&self.root).is_ok_and(|c| c.scip.enabled) {
             if let Ok(scip_edges) = lock(&self.store).load_scip_edges() {
                 crate::scip_ingest::merge_scip_edges_into_graph(&mut write(&self.graph), &scip_edges);
@@ -731,6 +741,42 @@ static TOOLS: &[ToolSpec] = &[
         handler: tool_get_cross_repo_impact,
     },
     ToolSpec {
+        name: "check_edit_safe",
+        title: "Pre-edit guardrail check",
+        description: "Evaluate a file (optionally with proposed_change content) against architectural rules and update trace://guardrails/status.",
+        read_only: true,
+        idempotent: true,
+        schema: schema_check_edit_safe,
+        handler: tool_check_edit_safe,
+    },
+    ToolSpec {
+        name: "check_duplication",
+        title: "Duplicate symbol check",
+        description: "Find existing symbols with the same name (case-insensitive) or high structural signature similarity. Requires `[guardrails] duplicate_detection = true`.",
+        read_only: true,
+        idempotent: true,
+        schema: schema_check_duplication,
+        handler: tool_check_duplication,
+    },
+    ToolSpec {
+        name: "check_rename",
+        title: "Rename safety check",
+        description: "Return all definitions, callers, and field references affected by renaming old_name, plus collisions if new_name already exists.",
+        read_only: true,
+        idempotent: true,
+        schema: schema_check_rename,
+        handler: tool_check_rename,
+    },
+    ToolSpec {
+        name: "check_architecture_drift",
+        title: "Architecture drift trend",
+        description: "Group current architectural rule violations by file and report violations introduced vs. removed over the last N days of git history.",
+        read_only: true,
+        idempotent: true,
+        schema: schema_check_architecture_drift,
+        handler: tool_check_architecture_drift,
+    },
+    ToolSpec {
         name: "eval_plan",
         title: "Evaluate change plan",
         description: "Check files you intend to create or modify against the project's architectural rules (.architectural-rules.json/.yaml or trace.toml). Pass paths, or {path, content} objects to check proposed content. Returns violations and whether the plan is allowed.",
@@ -1083,6 +1129,48 @@ fn schema_get_cross_repo_impact() -> Value {
             "symbol": { "type": "string", "description": "Symbol name whose cross-repo impact to compute" },
         },
         "required": ["symbol"],
+    })
+}
+
+fn schema_check_edit_safe() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "file": path_prop("File to check"),
+            "proposed_change": { "type": "string", "description": "Optional proposed full file content" },
+        },
+        "required": ["file"],
+    })
+}
+
+fn schema_check_duplication() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "symbol_name": { "type": "string", "description": "Symbol name to check for duplicates" },
+            "file": path_prop("Optional source file containing the symbol"),
+        },
+        "required": ["symbol_name"],
+    })
+}
+
+fn schema_check_rename() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "old_name": { "type": "string", "description": "Existing symbol name" },
+            "new_name": { "type": "string", "description": "Proposed replacement name (checked for collisions)" },
+        },
+        "required": ["old_name"],
+    })
+}
+
+fn schema_check_architecture_drift() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "days": { "type": "integer", "minimum": 1, "maximum": 365, "default": 30, "description": "Lookback window in days" },
+        },
     })
 }
 
@@ -1654,6 +1742,39 @@ fn tool_get_cross_repo_impact(s: &Server, _: &Session, a: &Args) -> ToolResult {
     serde_json::to_value(report).map_err(|e| e.to_string())
 }
 
+fn tool_check_edit_safe(s: &Server, _: &Session, a: &Args) -> ToolResult {
+    let file = a.required_str("file")?;
+    let proposed = a.str("proposed_change")?.map(str::to_string);
+    let status = crate::guardrails::evaluate_edit(&s.root, file, proposed)?;
+    serde_json::to_value(status).map_err(|e| e.to_string())
+}
+
+fn tool_check_duplication(s: &Server, _: &Session, a: &Args) -> ToolResult {
+    crate::guardrails::require_duplicate_detection(&s.root)?;
+    let symbol_name = a.required_str("symbol_name")?;
+    let file = a
+        .opt_str("file")?
+        .map(|f| resolve_in_root(&s.root, f).map(|r| r.rel))
+        .transpose()?;
+    let graph = s.graph()?;
+    let matches = crate::guardrails::check_duplication(&graph, symbol_name, file.as_deref());
+    Ok(json!({ "symbol_name": symbol_name, "total": matches.len(), "matches": matches }))
+}
+
+fn tool_check_rename(s: &Server, _: &Session, a: &Args) -> ToolResult {
+    let old_name = a.required_str("old_name")?;
+    let new_name = a.opt_str("new_name")?;
+    let graph = s.graph()?;
+    let report = crate::guardrails::check_rename(&graph, old_name, new_name);
+    serde_json::to_value(report).map_err(|e| e.to_string())
+}
+
+fn tool_check_architecture_drift(s: &Server, _: &Session, a: &Args) -> ToolResult {
+    let days = a.limit("days", 30, 365)? as u64;
+    let report = crate::guardrails::check_architecture_drift(&s.root, days);
+    serde_json::to_value(report).map_err(|e| e.to_string())
+}
+
 fn list_resources() -> Vec<Value> {
     vec![
         json!({
@@ -1684,6 +1805,12 @@ fn list_resources() -> Vec<Value> {
             "uri": "trace://decisions",
             "name": "Accepted ADRs",
             "description": "Accepted Architecture Decision Records in this repository",
+            "mimeType": "application/json",
+        }),
+        json!({
+            "uri": "trace://guardrails/status",
+            "name": "Guardrails status",
+            "description": "Latest pre-edit / watcher architectural rule verdict",
             "mimeType": "application/json",
         }),
     ]
@@ -1735,6 +1862,10 @@ impl Server {
                 );
                 let items: Vec<_> = hits.into_iter().map(|(r, _)| r).collect();
                 json!({ "decisions": items })
+            }
+            "trace://guardrails/status" => {
+                serde_json::to_value(crate::guardrails::load_status(&self.root))
+                    .map_err(|e| RpcError::new(INTERNAL_ERROR, e.to_string()))?
             }
             _ => {
                 return Err(RpcError::new(
@@ -3640,7 +3771,7 @@ mod tests {
             json!({"jsonrpc":"2.0","id":10,"method":"resources/list"}),
         )
         .unwrap();
-        assert_eq!(rlist["result"]["resources"].as_array().unwrap().len(), 5);
+        assert_eq!(rlist["result"]["resources"].as_array().unwrap().len(), 6);
         let rread = rpc(
             &server,
             &mut session,
