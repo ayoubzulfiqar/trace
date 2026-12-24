@@ -467,8 +467,23 @@ pub fn merge_scip_edges_into_graph(graph: &mut StructuralGraph, scip_edges: &[Sc
         let mut merged_edges: Vec<CallEdge> = Vec::with_capacity(
             updated.facts.call_edges.len() + scip_list.len(),
         );
-        // Add SCIP-resolved edges first.
+        let mut merged_field_refs: Vec<crate::structural::FieldRef> =
+            updated.facts.field_refs.clone();
+        // Add SCIP-resolved edges first. Type/field references (symbols without
+        // trailing `().` signature) are also surfaced as `field_refs` with
+        // `resolution_tier = "scip_resolved"`.
         for se in scip_list {
+            let is_callable_sig = se.target_symbol.contains('(');
+            if !is_callable_sig {
+                merged_field_refs.push(crate::structural::FieldRef {
+                    from_file: rel.into(),
+                    owner: se.caller.clone(),
+                    target: se.qualifier.clone().unwrap_or_else(|| se.callee.clone()),
+                    field: se.qualifier.as_ref().map(|_| se.callee.clone()),
+                    line: se.line,
+                    resolution_tier: ResolutionTier::ScipResolved,
+                });
+            }
             merged_edges.push(CallEdge {
                 from_file: rel.into(),
                 caller: se.caller.clone(),
@@ -492,6 +507,7 @@ pub fn merge_scip_edges_into_graph(graph: &mut StructuralGraph, scip_edges: &[Sc
             }
         }
         updated.facts.call_edges = merged_edges;
+        updated.facts.field_refs = merged_field_refs;
         graph.insert_file(rel.to_string(), updated);
     }
 }

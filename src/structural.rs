@@ -309,6 +309,26 @@ pub struct CallEdge {
     pub resolution_tier: ResolutionTier,
 }
 
+/// A type/field reference edge: `owner` in `from_file` references `target`
+/// (and optionally accesses `field`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FieldRef {
+    #[serde(default, skip_serializing)]
+    pub from_file: Arc<str>,
+    /// Qualified name of the enclosing callable/type, or `<module>`.
+    pub owner: String,
+    /// Referenced type, struct, or receiver name.
+    pub target: String,
+    /// Optional accessed field name (e.g. `exp_secs`, `order_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    #[serde(default)]
+    pub line: usize,
+    /// Confidence tier for how this edge was resolved.
+    #[serde(default, skip_serializing_if = "ResolutionTier::is_default")]
+    pub resolution_tier: ResolutionTier,
+}
+
 /// Caller name used for code that runs outside any function.
 pub const MODULE_SCOPE: &str = "<module>";
 
@@ -325,6 +345,9 @@ pub struct FileFacts {
     pub routes: Vec<Route>,
     #[serde(default)]
     pub call_edges: Vec<CallEdge>,
+    /// Type and struct-field references extracted from AST or SCIP.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub field_refs: Vec<FieldRef>,
     /// The parser recovered from syntax errors; facts may be incomplete.
     #[serde(default)]
     pub has_parse_errors: bool,
@@ -346,12 +369,15 @@ impl FileFacts {
         for e in &mut self.call_edges {
             e.from_file = Arc::clone(&path);
         }
+        for f in &mut self.field_refs {
+            f.from_file = Arc::clone(&path);
+        }
     }
 }
 
 /// Bump when extractor semantics change: every cached extraction with an
 /// older version is re-parsed on the next refresh.
-pub const STRUCTURAL_EXTRACTOR_VERSION: u32 = 5;
+pub const STRUCTURAL_EXTRACTOR_VERSION: u32 = 6;
 
 /// Max file size to parse (2 MB). Bigger files are almost always generated.
 pub const MAX_FILE_BYTES: u64 = 2_000_000;
@@ -821,6 +847,53 @@ impl<'a> Extractor<'a> {
         });
     }
 
+    fn push_field_ref(&mut self, node: Node, target: &str, field: Option<&str>) {
+        let target = target.trim();
+        if target.is_empty() {
+            return;
+        }
+        let owner = self
+            .callers
+            .last()
+            .cloned()
+            .unwrap_or_else(|| MODULE_SCOPE.to_string());
+        self.facts.field_refs.push(FieldRef {
+            from_file: Arc::clone(&self.path),
+            owner,
+            target: target.to_string(),
+            field: field
+                .map(str::trim)
+                .filter(|f| !f.is_empty())
+                .map(str::to_string),
+            line: node.start_position().row + 1,
+            resolution_tier: ResolutionTier::TreeSitter,
+        });
+    }
+
+    /// Collect referenced `type_identifier` names inside a Rust signature node
+    /// (parameters, return type, struct fields) using an iterative walk.
+    fn collect_rust_type_refs(&mut self, root: Node) {
+        const BUILTINS: &[&str] = &[
+            "Self", "String", "Option", "Result", "Vec", "Box", "Arc", "Rc", "HashMap", "BTreeMap",
+            "HashSet", "BTreeSet", "Path", "PathBuf", "str", "bool", "char", "usize", "isize",
+            "u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32", "i64", "i128", "f32", "f64",
+        ];
+        let mut stack = vec![root];
+        let mut seen = HashSet::new();
+        while let Some(n) = stack.pop() {
+            if n.kind() == "type_identifier" {
+                let name = self.text(n);
+                if !name.is_empty() && !BUILTINS.contains(&name) && seen.insert(name.to_string()) {
+                    self.push_field_ref(n, name, None);
+                }
+            }
+            let mut cursor = n.walk();
+            for child in n.named_children(&mut cursor) {
+                stack.push(child);
+            }
+        }
+    }
+
     /// Declaration header: from the node start up to `end` (usually the body),
     /// whitespace-collapsed and capped.
     fn signature(&self, node: Node, end: Option<usize>) -> String {
@@ -880,6 +953,17 @@ impl<'a> Extractor<'a> {
                     let exported = has_child(node, "visibility_modifier")
                         || (self.container() == Container::Trait && self.scope_exported());
                     self.push_symbol(node, name_node, name, kind, exported, None);
+                }
+                if self.at_top_level() {
+                    let caller = self.caller_name(name);
+                    self.callers.push(caller);
+                    if let Some(params) = node.child_by_field_name("parameters") {
+                        self.collect_rust_type_refs(params);
+                    }
+                    if let Some(ret) = node.child_by_field_name("return_type") {
+                        self.collect_rust_type_refs(ret);
+                    }
+                    self.callers.pop();
                 }
                 if let Some(body) = node.child_by_field_name("body") {
                     let caller = self.caller_name(name);
@@ -994,6 +1078,28 @@ impl<'a> Extractor<'a> {
                         vec![(local.into(), name.into())],
                     );
                 }
+            }
+            "struct_expression" => {
+                if let Some(name_node) = node.child_by_field_name("name") {
+                    let ty = self.rust_type_name(name_node);
+                    if !ty.is_empty() {
+                        self.push_field_ref(name_node, &ty, None);
+                    }
+                }
+                q.children(node);
+            }
+            "field_expression" => {
+                if let (Some(val), Some(fld)) = (
+                    node.child_by_field_name("value"),
+                    node.child_by_field_name("field"),
+                ) {
+                    let recv = self.text(val).trim();
+                    let field = self.text(fld).trim();
+                    if !recv.is_empty() && !field.is_empty() {
+                        self.push_field_ref(node, recv, Some(field));
+                    }
+                }
+                q.children(node);
             }
             "call_expression" => {
                 if let Some(func) = node.child_by_field_name("function") {
@@ -6173,6 +6279,23 @@ impl StructuralGraph {
 
     pub fn call_edges(&self) -> impl Iterator<Item = &CallEdge> {
         self.files.values().flat_map(|f| f.facts.call_edges.iter())
+    }
+
+    pub fn field_refs(&self) -> impl Iterator<Item = &FieldRef> {
+        self.files.values().flat_map(|f| f.facts.field_refs.iter())
+    }
+
+    /// Find type/field references targeting `name` (by type name or last path segment).
+    pub fn find_field_refs(&self, target: &str) -> Vec<&FieldRef> {
+        let (_, simple) = split_qualified(target.trim());
+        self.field_refs()
+            .filter(|f| {
+                f.target == target
+                    || f.target == simple
+                    || last_segment(&f.target) == simple
+                    || f.field.as_deref() == Some(simple)
+            })
+            .collect()
     }
 
     pub fn stats(&self) -> GraphStats {

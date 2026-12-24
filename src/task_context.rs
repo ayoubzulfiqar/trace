@@ -272,6 +272,7 @@ enum SourceBucket {
     Caller,
     Callee,
     Importer,
+    FieldReference,
     ExactMatch,
     PartialMatch,
     SameFileDef,
@@ -286,10 +287,11 @@ impl SourceBucket {
             SourceBucket::Caller => 1,
             SourceBucket::Callee => 2,
             SourceBucket::Importer => 3,
-            SourceBucket::ExactMatch => 4,
-            SourceBucket::PartialMatch => 5,
-            SourceBucket::SameFileDef => 6,
-            SourceBucket::Fallback => 7,
+            SourceBucket::FieldReference => 4,
+            SourceBucket::ExactMatch => 5,
+            SourceBucket::PartialMatch => 6,
+            SourceBucket::SameFileDef => 7,
+            SourceBucket::Fallback => 8,
         }
     }
 
@@ -299,6 +301,7 @@ impl SourceBucket {
             SourceBucket::Caller => 0.84,
             SourceBucket::Callee => 0.68,
             SourceBucket::Importer => 0.54,
+            SourceBucket::FieldReference => 0.48,
             SourceBucket::ExactMatch => 0.42,
             SourceBucket::PartialMatch => 0.28,
             SourceBucket::SameFileDef => 0.12,
@@ -630,6 +633,25 @@ pub fn build_task_context(
                 Some(edge.resolution_tier.as_str()),
             );
         }
+        for fref in graph.find_field_refs(sym_name).into_iter().take(16) {
+            let sdeg = *symbol_in_degree.get(&fref.owner).unwrap_or(&0)
+                + *symbol_out_degree.get(&fref.owner).unwrap_or(&0);
+            let reason = match &fref.field {
+                Some(fld) => format!("field_reference `{}.{fld}`", fref.target),
+                None => format!("references type `{}`", fref.target),
+            };
+            upsert(
+                &fref.from_file,
+                &fref.owner,
+                fref.line,
+                fref.line,
+                "field_reference",
+                reason,
+                SourceBucket::FieldReference,
+                sdeg,
+                Some(fref.resolution_tier.as_str()),
+            );
+        }
     }
 
     let seed_files: Vec<String> = matched_files.iter().take(10).cloned().collect();
@@ -839,6 +861,7 @@ pub fn build_task_context(
                     | SourceBucket::ScipCaller
                     | SourceBucket::Caller
                     | SourceBucket::Callee
+                    | SourceBucket::FieldReference
             );
             if capped {
                 let key = (

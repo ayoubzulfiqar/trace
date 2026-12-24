@@ -42,7 +42,7 @@ pub fn normalize_rel(path: &str) -> String {
 // ── Structural symbol model (re-exported from structural.rs) ───────────────────
 
 pub use crate::structural::{
-    CallEdge, FileFacts, Import, IndexedFile, ObservationSource, ResolutionTier, Route,
+    CallEdge, FieldRef, FileFacts, Import, IndexedFile, ObservationSource, ResolutionTier, Route,
     StructuralGraph, Symbol, SymbolKind, STRUCTURAL_EXTRACTOR_VERSION,
 };
 
