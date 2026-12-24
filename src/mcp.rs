@@ -804,6 +804,24 @@ static TOOLS: &[ToolSpec] = &[
         handler: tool_find_service_endpoint,
     },
     ToolSpec {
+        name: "assess_change_risk",
+        title: "Assess change risk",
+        description: "Score change risk (low/medium/high/critical) for a symbol or file from blast radius, complexity, 90-day git churn, heuristic test coverage, and coupling. Requires `[risk] enabled = true`.",
+        read_only: true,
+        idempotent: true,
+        schema: schema_assess_change_risk,
+        handler: tool_assess_change_risk,
+    },
+    ToolSpec {
+        name: "compare_branches",
+        title: "Compare branches",
+        description: "Offline symbol-level diff between two git branches using merge-base, annotating modified symbols with blast radius and risk level. Requires `[risk] enabled = true`.",
+        read_only: true,
+        idempotent: true,
+        schema: schema_compare_branches,
+        handler: tool_compare_branches,
+    },
+    ToolSpec {
         name: "eval_plan",
         title: "Evaluate change plan",
         description: "Check files you intend to create or modify against the project's architectural rules (.architectural-rules.json/.yaml or trace.toml). Pass paths, or {path, content} objects to check proposed content. Returns violations and whether the plan is allowed.",
@@ -1218,6 +1236,27 @@ fn schema_find_service_endpoint() -> Value {
             "path": { "type": "string", "description": "HTTP route path or fragment (e.g. /users/{id})" },
         },
         "required": ["path"],
+    })
+}
+
+fn schema_assess_change_risk() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "symbol_or_file": { "type": "string", "description": "Symbol name or repository file path" },
+        },
+        "required": ["symbol_or_file"],
+    })
+}
+
+fn schema_compare_branches() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "base": { "type": "string", "description": "Base git branch or ref (e.g. main)" },
+            "head": { "type": "string", "description": "Head git branch or ref (e.g. feature/auth)" },
+        },
+        "required": ["base", "head"],
     })
 }
 
@@ -1842,6 +1881,23 @@ fn tool_find_service_endpoint(s: &Server, _: &Session, a: &Args) -> ToolResult {
     let path = a.required_str("path")?;
     let graph = s.graph()?;
     Ok(crate::infra::find_service_endpoint(&s.root, &graph, path))
+}
+
+fn tool_assess_change_risk(s: &Server, _: &Session, a: &Args) -> ToolResult {
+    crate::risk::require_enabled(&s.root)?;
+    let target = a.required_str("symbol_or_file")?.trim();
+    let graph = s.graph()?;
+    let report = crate::risk::assess_change_risk(&s.root, &graph, target);
+    serde_json::to_value(report).map_err(|e| e.to_string())
+}
+
+fn tool_compare_branches(s: &Server, _: &Session, a: &Args) -> ToolResult {
+    crate::risk::require_enabled(&s.root)?;
+    let base = a.required_str("base")?.trim();
+    let head = a.required_str("head")?.trim();
+    let graph = s.graph()?;
+    let diff = crate::risk::compare_branches(&s.root, &graph, base, head)?;
+    serde_json::to_value(diff).map_err(|e| e.to_string())
 }
 
 fn list_resources() -> Vec<Value> {

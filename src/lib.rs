@@ -33,6 +33,7 @@ pub mod lang_plugin;
 pub mod mcp;
 pub mod model;
 pub mod retrieval;
+pub mod risk;
 pub mod root;
 pub mod scan;
 pub mod scip_ingest;

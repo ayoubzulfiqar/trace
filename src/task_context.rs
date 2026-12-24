@@ -54,6 +54,10 @@ pub struct TaskContext {
     pub entries: Vec<ContextEntry>,
     pub suggested_next_tools: Vec<String>,
     pub truncated: bool,
+    /// Optional change risk summary derived from the top-ranked symbol
+    /// (present only when `[risk] enabled = true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_summary: Option<crate::risk::RiskSummary>,
 }
 
 /// Candidates extracted lexically from a task description.
@@ -1030,6 +1034,7 @@ pub fn build_task_context(
         entries: headroom_entries.clone(),
         suggested_next_tools: Vec::new(),
         truncated: false,
+        risk_summary: None,
     };
     let ranked_entries = if current_tokens(&probe) <= budget {
         headroom_entries
@@ -1076,6 +1081,7 @@ pub fn build_task_context(
         entries: Vec::new(),
         suggested_next_tools,
         truncated: false,
+        risk_summary: None,
     };
     for entry in ranked_entries {
         payload.entries.push(entry);
@@ -1083,6 +1089,16 @@ pub fn build_task_context(
             payload.entries.pop();
             payload.truncated = true;
             break;
+        }
+    }
+    if trace_cfg.risk.enabled {
+        if let Some(top) = payload.entries.first() {
+            let target = if top.symbol == "<module>" {
+                top.file.as_str()
+            } else {
+                top.symbol.as_str()
+            };
+            payload.risk_summary = Some(crate::risk::assess_change_risk(root, graph, target).summary);
         }
     }
     if payload.truncated {
