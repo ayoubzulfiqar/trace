@@ -265,6 +265,51 @@ fn load_rule_signals(root: &Path) -> RuleSignals {
     }
 }
 
+/// Source category used for per-file contribution capping and strict ranking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceBucket {
+    ScipCaller,
+    Caller,
+    Callee,
+    Importer,
+    ExactMatch,
+    PartialMatch,
+    SameFileDef,
+    Fallback,
+}
+
+impl SourceBucket {
+    /// Rank priority (lower = higher priority).
+    fn priority(self) -> u8 {
+        match self {
+            SourceBucket::ScipCaller => 0,
+            SourceBucket::Caller => 1,
+            SourceBucket::Callee => 2,
+            SourceBucket::Importer => 3,
+            SourceBucket::ExactMatch => 4,
+            SourceBucket::PartialMatch => 5,
+            SourceBucket::SameFileDef => 6,
+            SourceBucket::Fallback => 7,
+        }
+    }
+
+    fn base_score(self) -> f64 {
+        match self {
+            SourceBucket::ScipCaller => 1.00,
+            SourceBucket::Caller => 0.84,
+            SourceBucket::Callee => 0.68,
+            SourceBucket::Importer => 0.54,
+            SourceBucket::ExactMatch => 0.42,
+            SourceBucket::PartialMatch => 0.28,
+            SourceBucket::SameFileDef => 0.12,
+            SourceBucket::Fallback => 0.10,
+        }
+    }
+}
+
+/// Maximum entries contributed by one source bucket within a single file.
+const MAX_PER_FILE_BUCKET: usize = 3;
+
 struct CandidateRecord {
     file: String,
     symbol: String,
@@ -272,6 +317,7 @@ struct CandidateRecord {
     line_end: usize,
     kind: String,
     reasons: Vec<String>,
+    bucket: SourceBucket,
     match_score: f64,
     degree: usize,
     resolution_tier: Option<String>,
@@ -336,16 +382,23 @@ pub fn build_task_context(
                       line_end: usize,
                       kind: &str,
                       reason: String,
-                      score: f64,
+                      bucket: SourceBucket,
                       degree: usize,
                       resolution_tier: Option<&str>| {
         if !in_scope(file) {
             return;
         }
+        let score = bucket.base_score();
         let key = record_key(file, symbol, line_start);
         match records.get_mut(&key) {
             Some(existing) => {
-                existing.match_score = existing.match_score.max(score);
+                if bucket.priority() < existing.bucket.priority() {
+                    existing.bucket = bucket;
+                    existing.match_score = score;
+                    existing.kind = kind.to_string();
+                } else if score > existing.match_score {
+                    existing.match_score = score;
+                }
                 existing.degree = existing.degree.max(degree);
                 if let Some(new_tier) = resolution_tier {
                     let replace = match existing.resolution_tier.as_deref() {
@@ -370,6 +423,7 @@ pub fn build_task_context(
                         line_end: line_end.max(line_start),
                         kind: kind.to_string(),
                         reasons: vec![reason],
+                        bucket,
                         match_score: score,
                         degree,
                         resolution_tier: resolution_tier.map(str::to_string),
@@ -379,7 +433,8 @@ pub fn build_task_context(
         }
     };
 
-    // 1. Direct file path matches.
+    // 1. Direct file path matches (low-priority same_file_definition prior only;
+    //    never pollutes seed_symbols or outranks graph evidence).
     for fp in &candidates.file_paths {
         for path in graph.file_paths() {
             if path == fp || path.ends_with(&format!("/{fp}")) || path_has_prefix(path, fp) {
@@ -394,12 +449,12 @@ pub fn build_task_context(
                             1,
                             "module",
                             format!("file matched `{fp}`"),
-                            0.75,
+                            SourceBucket::SameFileDef,
                             deg,
                             None,
                         );
                     }
-                    for sym in indexed.facts.symbols.iter().take(12) {
+                    for sym in &indexed.facts.symbols {
                         let q = sym.qualified_name();
                         let sdeg = *symbol_in_degree.get(&sym.name).unwrap_or(&0)
                             + *symbol_out_degree.get(&q).unwrap_or(&0);
@@ -409,19 +464,18 @@ pub fn build_task_context(
                             sym.line,
                             sym.end_line,
                             sym.kind.as_str(),
-                            format!("defined in matched file `{fp}`"),
-                            0.78,
+                            format!("same_file_definition in `{fp}`"),
+                            SourceBucket::SameFileDef,
                             sdeg,
                             None,
                         );
-                        matched_symbols.insert(q);
                     }
                 }
             }
         }
     }
 
-    // 2. Qualified symbol matches (highest lexical confidence).
+    // 2. Qualified symbol matches (exact lexical match; seeds graph expansion).
     for qsym in &candidates.qualified_symbols {
         for sym in graph.definitions(qsym) {
             let q = sym.qualified_name();
@@ -434,7 +488,7 @@ pub fn build_task_context(
                 sym.end_line,
                 sym.kind.as_str(),
                 format!("exact qualified match for `{qsym}`"),
-                1.0,
+                SourceBucket::ExactMatch,
                 sdeg,
                 None,
             );
@@ -464,17 +518,15 @@ pub fn build_task_context(
                 continue;
             }
             let q = sym.qualified_name();
-            let score = if exact {
-                0.95
-            } else if is_substr {
-                0.68
+            let bucket = if exact {
+                SourceBucket::ExactMatch
             } else {
-                0.45
+                SourceBucket::PartialMatch
             };
             let sdeg = *symbol_in_degree.get(&sym.name).unwrap_or(&0)
                 + *symbol_out_degree.get(&q).unwrap_or(&0);
             let reason = if exact {
-                format!("definition matching `{ident}`")
+                format!("exact match for `{ident}`")
             } else {
                 format!("symbol matching `{ident}`")
             };
@@ -485,7 +537,7 @@ pub fn build_task_context(
                 sym.end_line,
                 sym.kind.as_str(),
                 reason,
-                score,
+                bucket,
                 sdeg,
                 None,
             );
@@ -497,7 +549,7 @@ pub fn build_task_context(
         }
     }
 
-    // Also include files matching identifier substrings when few symbols matched.
+    // Also include files matching identifier substrings only when no symbols matched.
     if matched_files.is_empty() {
         for ident in &candidates.identifiers {
             let needle = ident.to_ascii_lowercase();
@@ -508,7 +560,7 @@ pub fn build_task_context(
                 if path.to_ascii_lowercase().contains(&needle) {
                     matched_files.insert(path.to_string());
                     if let Some(indexed) = graph.file(path) {
-                        for sym in indexed.facts.symbols.iter().take(6) {
+                        for sym in &indexed.facts.symbols {
                             let q = sym.qualified_name();
                             let sdeg = *symbol_in_degree.get(&sym.name).unwrap_or(&0)
                                 + *symbol_out_degree.get(&q).unwrap_or(&0);
@@ -518,8 +570,8 @@ pub fn build_task_context(
                                 sym.line,
                                 sym.end_line,
                                 sym.kind.as_str(),
-                                format!("file path matches `{ident}`"),
-                                0.58,
+                                format!("same_file_definition in `{path}`"),
+                                SourceBucket::SameFileDef,
                                 sdeg,
                                 None,
                             );
@@ -532,14 +584,21 @@ pub fn build_task_context(
     }
 
     // 4. Expand callers, callees, and importers of seed symbols/files.
+    //    Graph evidence strictly outranks exact name matches and same-file priors.
     seed_symbols.sort();
     seed_symbols.dedup();
     seed_symbols.truncate(16);
 
     for sym_name in &seed_symbols {
-        for (edge, _) in graph.find_callers(sym_name).into_iter().take(10) {
+        for (edge, _) in graph.find_callers(sym_name).into_iter().take(20) {
             let sdeg = *symbol_in_degree.get(&edge.caller).unwrap_or(&0)
                 + *symbol_out_degree.get(&edge.caller).unwrap_or(&0);
+            let bucket = if edge.resolution_tier == crate::structural::ResolutionTier::ScipResolved
+            {
+                SourceBucket::ScipCaller
+            } else {
+                SourceBucket::Caller
+            };
             upsert(
                 &edge.from_file,
                 &edge.caller,
@@ -547,12 +606,12 @@ pub fn build_task_context(
                 edge.line,
                 "caller",
                 format!("calls `{sym_name}`"),
-                0.62,
+                bucket,
                 sdeg,
                 Some(edge.resolution_tier.as_str()),
             );
         }
-        for edge in graph.find_callees(sym_name, None).into_iter().take(8) {
+        for edge in graph.find_callees(sym_name, None).into_iter().take(16) {
             let sdeg = *symbol_in_degree.get(&edge.callee).unwrap_or(&0);
             upsert(
                 &edge.from_file,
@@ -561,7 +620,7 @@ pub fn build_task_context(
                 edge.line,
                 "callee",
                 format!("called by `{sym_name}`"),
-                0.50,
+                SourceBucket::Callee,
                 sdeg,
                 Some(edge.resolution_tier.as_str()),
             );
@@ -570,7 +629,7 @@ pub fn build_task_context(
 
     let seed_files: Vec<String> = matched_files.iter().take(10).cloned().collect();
     for file in &seed_files {
-        for hit in graph.find_importers(file).into_iter().take(8) {
+        for hit in graph.find_importers(file).into_iter().take(12) {
             let deg = *file_in_degree.get(&*hit.import.from_file).unwrap_or(&0);
             upsert(
                 &hit.import.from_file,
@@ -579,7 +638,7 @@ pub fn build_task_context(
                 hit.import.line,
                 "importer",
                 format!("imports `{file}`"),
-                0.48,
+                SourceBucket::Importer,
                 deg,
                 Some("tree_sitter"),
             );
@@ -614,7 +673,7 @@ pub fn build_task_context(
                             def.line,
                             "cross_repo_definition",
                             format!("defined in project `{}`", def.project),
-                            0.72,
+                            SourceBucket::Importer,
                             1,
                             Some("tree_sitter"),
                         );
@@ -622,10 +681,10 @@ pub fn build_task_context(
                     }
                     for caller in impact.callers.iter().take(10) {
                         let key_file = format!("{}:{}", caller.project, caller.file);
-                        let score = if caller.confidence == "manifest_linked" {
-                            0.74
+                        let bucket = if caller.resolution_tier == "scip_resolved" {
+                            SourceBucket::ScipCaller
                         } else {
-                            0.56
+                            SourceBucket::Caller
                         };
                         upsert(
                             &key_file,
@@ -637,7 +696,7 @@ pub fn build_task_context(
                                 "cross-repo caller of `{sym_name}` in project `{}` ({})",
                                 caller.project, caller.confidence
                             ),
-                            score,
+                            bucket,
                             2,
                             Some(caller.resolution_tier.as_str()),
                         );
@@ -677,7 +736,8 @@ pub fn build_task_context(
                 line_end: sym.end_line.max(sym.line),
                 kind: sym.kind.as_str().to_string(),
                 reasons: vec!["high-centrality exported symbol in scope".to_string()],
-                match_score: 0.35,
+                bucket: SourceBucket::Fallback,
+                match_score: SourceBucket::Fallback.base_score(),
                 degree: sdeg,
                 resolution_tier: None,
             });
@@ -685,9 +745,10 @@ pub fn build_task_context(
     }
 
     // 6. Compute composite relevance score:
-    //    lexical match (0.55) + centrality (0.20) + git recency (0.10) + rule proximity (0.15)
+    //    graph/match tier (0.78) + centrality (0.10) + git recency (0.05) + rule proximity (0.07)
+    //    This ensures graph evidence strictly outranks same-file priors.
     let max_degree = records.values().map(|r| r.degree).max().unwrap_or(1).max(1) as f64;
-    let mut entries: Vec<ContextEntry> = records
+    let mut scored: Vec<(SourceBucket, ContextEntry)> = records
         .into_values()
         .map(|rec| {
             let centrality = (rec.degree as f64 / max_degree).min(1.0);
@@ -724,43 +785,81 @@ pub fn build_task_context(
                 reasons.push("covered by architectural rule".into());
             }
 
-            let composite = (rec.match_score * 0.55
-                + centrality * 0.20
-                + recency_score * 0.10
-                + rule_score * 0.15)
+            let composite = (rec.match_score * 0.78
+                + centrality * 0.10
+                + recency_score * 0.05
+                + rule_score * 0.07)
                 .clamp(0.0, 1.0);
             let rounded = (composite * 100.0).round() / 100.0;
 
-            ContextEntry {
-                file: rec.file,
-                symbol: rec.symbol,
-                line_range: [rec.line_start, rec.line_end],
-                kind: rec.kind,
-                rationale: reasons.join("; "),
-                relevance_score: rounded,
-                resolution_tier: rec.resolution_tier,
-            }
+            (
+                rec.bucket,
+                ContextEntry {
+                    file: rec.file,
+                    symbol: rec.symbol,
+                    line_range: [rec.line_start, rec.line_end],
+                    kind: rec.kind,
+                    rationale: reasons.join("; "),
+                    relevance_score: rounded,
+                    resolution_tier: rec.resolution_tier,
+                },
+            )
         })
         .collect();
 
-    entries.sort_by(|a, b| {
-        b.relevance_score
-            .partial_cmp(&a.relevance_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
+    // Sort strictly by evidence tier first, then composite score, then deterministic tie-breakers.
+    scored.sort_by(|(ba, a), (bb, b)| {
+        ba.priority()
+            .cmp(&bb.priority())
+            .then_with(|| {
+                b.relevance_score
+                    .partial_cmp(&a.relevance_score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
             .then_with(|| a.file.cmp(&b.file))
             .then_with(|| a.line_range[0].cmp(&b.line_range[0]))
             .then_with(|| a.symbol.cmp(&b.symbol))
     });
 
+    // Cap per-source contributions per file (max 3 same-file definitions,
+    // max 3 callers per file, max 3 callees per file).
+    let mut bucket_file_counts: HashMap<(u8, String), usize> = HashMap::new();
+    let mut ranked_entries: Vec<ContextEntry> = Vec::with_capacity(scored.len());
+    for (bucket, entry) in scored {
+        let capped = matches!(
+            bucket,
+            SourceBucket::SameFileDef
+                | SourceBucket::ScipCaller
+                | SourceBucket::Caller
+                | SourceBucket::Callee
+        );
+        if capped {
+            let key = (
+                if matches!(bucket, SourceBucket::ScipCaller | SourceBucket::Caller) {
+                    SourceBucket::Caller.priority()
+                } else {
+                    bucket.priority()
+                },
+                entry.file.clone(),
+            );
+            let count = bucket_file_counts.entry(key).or_default();
+            if *count >= MAX_PER_FILE_BUCKET {
+                continue;
+            }
+            *count += 1;
+        }
+        ranked_entries.push(entry);
+    }
+
     // Suggested follow-up tools based on what was found.
     let mut suggested_next_tools = Vec::new();
-    if let Some(first) = entries.first() {
+    if let Some(first) = ranked_entries.first() {
         if first.symbol != "<module>" {
             suggested_next_tools.push("find_impact".to_string());
         }
         suggested_next_tools.push("get_symbol_outline".to_string());
     }
-    if entries
+    if ranked_entries
         .iter()
         .any(|e| e.rationale.contains("architectural rule"))
     {
@@ -775,8 +874,8 @@ pub fn build_task_context(
         suggested_next_tools.push("get_cross_repo_impact".to_string());
     }
 
-    let total_candidates = entries.len();
-    let distinct_files: HashSet<&str> = entries.iter().map(|e| e.file.as_str()).collect();
+    let total_candidates = ranked_entries.len();
+    let distinct_files: HashSet<&str> = ranked_entries.iter().map(|e| e.file.as_str()).collect();
     let base_summary = format!(
         "Found {total_candidates} relevant symbol(s) across {} file(s) for task context (candidates: {} files, {} symbols).",
         distinct_files.len(),
@@ -784,22 +883,26 @@ pub fn build_task_context(
         candidates.identifiers.len() + candidates.qualified_symbols.len(),
     );
 
+    // Fill the budget strictly from the top of the ranked list and stop at
+    // the first entry that does not fit (no backfilling with lower-ranked entries).
     let mut payload = TaskContext {
         summary: base_summary,
-        entries,
+        entries: Vec::new(),
         suggested_next_tools,
         truncated: false,
     };
-
-    // Enforce max_tokens by dropping lowest-ranked entries from the tail.
     let current_tokens = |p: &TaskContext| {
         serde_json::to_string(p)
             .map(|s| estimate_tokens(&s))
             .unwrap_or(0)
     };
-    while !payload.entries.is_empty() && current_tokens(&payload) > budget {
-        payload.entries.pop();
-        payload.truncated = true;
+    for entry in ranked_entries {
+        payload.entries.push(entry);
+        if current_tokens(&payload) > budget {
+            payload.entries.pop();
+            payload.truncated = true;
+            break;
+        }
     }
     if payload.truncated {
         let kept_files: HashSet<&str> = payload.entries.iter().map(|e| e.file.as_str()).collect();
