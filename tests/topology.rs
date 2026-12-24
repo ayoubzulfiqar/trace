@@ -125,4 +125,34 @@ fn topology_mcp_tools_respect_flag_and_find_cross_repo_callers() {
         .collect();
     assert!(impacted.contains(&"core-lib"));
     assert!(impacted.contains(&"billing-svc"));
+
+    // When [topology] enabled = true, get_task_context includes cross-repo callers and impact.
+    let (ctx, err) = call_tool(
+        &server,
+        &mut session,
+        "get_task_context",
+        json!({ "task_description": "Update calculate_tax rounding logic" }),
+    );
+    assert!(!err, "{ctx}");
+    let entries = ctx["entries"].as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["kind"] == "cross_repo_definition"
+                && e["file"] == "core-lib:src/lib.rs"),
+        "expected cross-repo definition from core-lib: {entries:?}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["kind"] == "cross_repo_caller"
+                && e["file"] == "billing-svc:src/main.rs"
+                && e["resolution_tier"] == "tree_sitter"),
+        "expected cross-repo caller from billing-svc: {entries:?}"
+    );
+    assert!(ctx["suggested_next_tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t == "get_cross_repo_impact"));
 }

@@ -586,6 +586,68 @@ pub fn build_task_context(
         }
     }
 
+    // 4b. When [topology] enabled = true and topology.sqlite exists, include
+    //     cross-repo callers and impact for candidate symbols.
+    let mut has_cross_repo = false;
+    if crate::config::TraceConfig::load(root).is_ok_and(|c| c.topology.enabled)
+        && root.join(crate::topology::TOPOLOGY_DB_REL).is_file()
+    {
+        if let Ok(topo) = crate::topology::TopologyStore::open_for_root(root) {
+            let mut topo_syms: Vec<String> = seed_symbols
+                .iter()
+                .chain(candidates.qualified_symbols.iter())
+                .chain(candidates.identifiers.iter())
+                .cloned()
+                .collect();
+            topo_syms.sort();
+            topo_syms.dedup();
+            topo_syms.truncate(12);
+
+            for sym_name in &topo_syms {
+                if let Ok(impact) = topo.get_cross_repo_impact(sym_name) {
+                    for def in impact.definitions.iter().take(4) {
+                        let key_file = format!("{}:{}", def.project, def.file);
+                        upsert(
+                            &key_file,
+                            &def.qualified_name,
+                            def.line,
+                            def.line,
+                            "cross_repo_definition",
+                            format!("defined in project `{}`", def.project),
+                            0.72,
+                            1,
+                            Some("tree_sitter"),
+                        );
+                        has_cross_repo = true;
+                    }
+                    for caller in impact.callers.iter().take(10) {
+                        let key_file = format!("{}:{}", caller.project, caller.file);
+                        let score = if caller.confidence == "manifest_linked" {
+                            0.74
+                        } else {
+                            0.56
+                        };
+                        upsert(
+                            &key_file,
+                            &caller.caller,
+                            caller.line,
+                            caller.line,
+                            "cross_repo_caller",
+                            format!(
+                                "cross-repo caller of `{sym_name}` in project `{}` ({})",
+                                caller.project, caller.confidence
+                            ),
+                            score,
+                            2,
+                            Some(caller.resolution_tier.as_str()),
+                        );
+                        has_cross_repo = true;
+                    }
+                }
+            }
+        }
+    }
+
     // 5. Fallback: when lexical extraction yields nothing (e.g. generic task),
     //    surface top-degree symbols in scope so the agent still gets a starting map.
     drop(upsert);
@@ -707,6 +769,9 @@ pub fn build_task_context(
     }
     if !suggested_next_tools.contains(&"eval_plan".to_string()) {
         suggested_next_tools.push("eval_plan".to_string());
+    }
+    if has_cross_repo {
+        suggested_next_tools.push("get_cross_repo_impact".to_string());
     }
 
     let total_candidates = entries.len();
