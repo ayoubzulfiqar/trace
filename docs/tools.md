@@ -242,6 +242,27 @@ Returns:
 
 Pair with the built-in MCP prompt `explain_task_context`.
 
+### Simulation vs. measured
+
+`scripts/bench_discovery.sh` reports two figures across a 6-package, 16-file (2,739 LOC), 20-task fixture:
+
+- **MCP payload tokens** (`13,058` vs `23,531` individual tools — `44.5% smaller`, `653` avg / `1,320` max per call).
+- **Simulated agent total tokens** (`Agt(ctx) = 19,353` vs `Agt(ind) = 83,530` — `76.8% smaller`, `62/63 = 98.4%` ground-truth recall), which sums request tokens + MCP response tokens + targeted snippet `Read`s (`±6` lines) + full-file `Read` penalties for missed symbols.
+
+**Real-agent validation attempt (this environment):**
+
+| Task | Sim `Agt(ctx)` | Sim `Agt(ind)` | OpenCode `tool_tok` | OpenCode API non-cached / cached | Steps |
+|---|---:|---:|---:|---:|---:|
+| `rename verify_token` | `930` | `5,028` | `945` | `212,307 / 106,368` | `3` |
+| `refactor require_auth` | `1,494` | `3,769` | `0` (no step) | `0 / 0` | `0` |
+| `fix refund_charge` | `1,003` | `5,122` | `24` | `120 / 105,472` | `1` |
+| `add field to TokenClaims` | `821` | `2,266` | `45` | `165 / 105,472` | `1` |
+
+- `claude` (Claude Code 2.1.318) was installed but unauthenticated (`Not logged in`).
+- `codex` (codex-cli 0.179.0) failed OAuth token refresh.
+- `opencode` (v2.6.7) ran in the fixture, but its shared daemon did **not** isolate `opencode.json` from the user's global ~105k-token system/skill preamble (and routed calls through `execute` instead of `trace` MCP directly).
+- **Honest verdict:** Real end-to-end MCP agent usage is **not yet cleanly measured** in this environment, so treat the `76.8% smaller` figure as a **simulated discovery-turn estimate** (not an end-to-end billed-token guarantee). In particular, the simulation **under-counts** total API tokens when an agent carries a large system prompt / tool-schema preamble, and assumes the agent trusts `get_task_context` line ranges instead of re-reading whole files. Only the MCP payload reduction (`44.5% smaller`) and recall (`62/63 = 98.4%`) are directly measured from `trace` itself.
+
 ## 6. Cross-repo topology
 
 Requires `[topology] enabled = true` in `.trace/config.toml`, `.trace/topology.json`, and a scanned `.trace/topology.sqlite` (see [docs/topology.md](topology.md)).
