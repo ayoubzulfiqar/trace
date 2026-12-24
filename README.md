@@ -63,11 +63,26 @@ Restart your agent or IDE and ask a structural question (for example: *"Find eve
 
 Recent additions close the gap with centralized code-graph services while keeping `trace` local-first, offline, and opt-in:
 
-- **`get_task_context` orchestration tool** — One MCP call replaces a chain of sequential discovery calls: extracts candidate symbols and paths lexically, gathers definitions/callers/callees/importers, ranks by graph centrality, git recency, and architectural rule proximity, and returns a compact token-bounded payload (paired with the `explain_task_context` prompt).
-- **Cross-repo topology (`[topology] enabled = true`)** — Register sibling repositories in `.trace/topology.json`, run `trace topology init` and `trace topology scan` to populate a shared `.trace/topology.sqlite` (keeping each repo's own `.trace/trace.db`), resolve manifest-based dependency edges (`package.json`, `go.mod`, `Cargo.toml`, `pyproject.toml`), and query `list_projects`, `find_cross_repo_callers`, and `get_cross_repo_impact`. See [docs/topology.md](docs/topology.md).
-- **SCIP ingestion (`[scip] enabled = true`, TS/Python pilot)** — Decodes `.scip` indexes via the official `scip` Rust crate (no hand-rolled protobuf parser), merges compiler-verified edges with `resolution_tier = "scip_resolved"` into SQLite schema v4 (`scip_edges`), and ships a per-language indexer registry that skips missing indexers cleanly while leaving Tree-sitter edges intact. Expose `resolution_tier` additively in `find_callers` / `find_callees`.
+- **`get_task_context` orchestration tool** — One MCP call replaces a chain of sequential discovery calls: extracts candidate symbols and paths lexically, gathers definitions, callers, callees, importers, type/field references (`field_reference`), and optional cross-repo callers when topology is enabled, ranks graph evidence ahead of same-file priors, and returns a compact token-bounded payload (paired with the `explain_task_context` prompt).
+- **Cross-repo topology (`[topology] enabled = true`)** — Register sibling repositories in `.trace/topology.json`, run `trace topology init` and `trace topology scan` to populate a shared `.trace/topology.sqlite` (keeping each repo's own `.trace/trace.db`), resolve manifest-based dependency edges (`package.json`, `go.mod`, `Cargo.toml`, `pyproject.toml`, marked `confidence = "manifest_only"`), and query `list_projects`, `find_cross_repo_callers`, and `get_cross_repo_impact`. See [docs/topology.md](docs/topology.md).
+- **SCIP ingestion (`[scip] enabled = true`, TS/Python pilot)** — Decodes `.scip` indexes via the official `scip` Rust crate (no hand-rolled protobuf parser), merges compiler-verified edges with `resolution_tier = "scip_resolved"` into SQLite schema v4 (`scip_edges`, idempotent replace per language; manual-only via `trace scip ingest`), and ships a per-language indexer registry that skips missing indexers cleanly while leaving Tree-sitter edges intact. Propagates `resolution_tier` additively across `find_callers`, `find_callees`, `get_task_context`, `find_cross_repo_callers`, and `get_cross_repo_impact`.
 - **Language plugin registry + Terraform (HCL)** — All 18 original languages now run through the unified `LanguagePlugin` registry in `src/lang_plugin.rs`, with **Terraform / HCL** (`.tf`, `.tfvars`, `.hcl`) added as the 19th language. See [docs/adding-a-language.md](docs/adding-a-language.md).
-- **Shared team graph mode (experimental, `[shared_graph] enabled = false`)** — Publish portable read-only SQLite snapshots (`trace publish --to <dir>`) and connect developer machines (`trace connect <location>` / `trace disconnect`) with optional shared-token auth and staleness fallback to local indexing. See [docs/shared-graph.md](docs/shared-graph.md).
+- **Shared team graph mode (experimental, `[shared_graph] enabled = false`)** — Publish portable read-only SQLite snapshots (`trace publish --to <dir>`) and connect developer machines (`trace connect <location>` / `trace disconnect`) with optional shared-token auth and staleness fallback (`max_staleness_secs`, default `3600`s) to local indexing. See [docs/shared-graph.md](docs/shared-graph.md).
+
+### Benchmark evidence (`get_task_context`)
+
+Reproduce locally with `./scripts/bench_discovery.sh` (synthetic **6-package, 16-file, 2,739 LOC** fixture, **20 realistic change tasks** including renames, field additions, bug fixes, and refactors):
+
+| Configuration | Ground-truth recall | MCP calls | MCP payload tokens | Sim. discovery-turn tokens |
+|---|---:|---:|---:|---:|
+| Individual tools baseline (`find_symbol`, `find_callers`, `find_callees`, `find_importers`, `find_impact`, `get_symbol_outline`) | — | `120` | `23,531` | `83,530` |
+| `get_task_context` (before ranking fix) | `37/63` (`58.7%`) | `20` | `42,408` (`80.2% larger`) | `76,543` (`8.4% smaller`) |
+| `get_task_context` (after ranking fix, cap=3) | `55/63` (`87.3%`) | `20` | `9,902` (`57.9% smaller`) | `23,340` (`72.1% smaller`) |
+| `get_task_context` (budget-aware cap=5, headroom) | `56/63` (`88.9%`) | `20` | `12,306` (`47.7% smaller`) | `24,558` (`70.6% smaller`) |
+| `get_task_context` (+ `field_reference` tracking) | `62/63` (`98.4%`) | `20` | `13,058` (`44.5% smaller`) | `19,353` (`76.8% smaller`) |
+| **`get_task_context` (current, headroom cap=6)** | **`63/63` (`100.0%`)** | **`20`** | **`14,262` (`39.4% smaller`, avg `713` / max `1,374`)** | **`19,443` (`76.7% smaller`)** |
+
+**Isolated real-agent check (OpenCode v2.6.7 + JSON-RPC tee wrapper):** On all 3/4 tasks where OpenCode reached `trace`, it called `get_task_context` once (`686`, `1,139`, and `672` MCP tokens) and made **`0` follow-up `Read` calls**. Note that OpenCode's own built-in preamble adds ~102k tokens per step, so `76.7% smaller` reflects **simulated discovery-layer tokens** (request + MCP response + `±6`-line snippet reads vs. full-file reads), and `39.4% smaller` is the directly measured MCP payload reduction — not an end-to-end billed-API-token guarantee. Full breakdown: [docs/tools.md#simulation-vs-measured](docs/tools.md#simulation-vs-measured).
 
 > **Database note:** Per-project state remains in `.trace/trace.db` for backward compatibility, while cross-repo topology lives separately in `.trace/topology.sqlite`. See [docs/configuration.md](docs/configuration.md#4-where-trace-stores-data) for backup and reset instructions.
 
@@ -77,7 +92,7 @@ Recent additions close the gap with centralized code-graph services while keepin
 
 ### 1. Structural Code Intelligence
 
-Instead of scanning text with regexes, agents query pre-indexed AST definitions, imports, routes, and call edges across **18 languages**:
+Instead of scanning text with regexes, agents query pre-indexed AST definitions, imports, routes, call edges, and type/field references across **19 languages**:
 
 - **Fast navigation:** Jump straight to file/line ranges via `get_symbol_outline`, `find_symbol`, `find_callers`, `find_callees`, `get_imports`, `find_importers`, and `list_routes`.
 - **Change impact & cycle analysis:** Compute transitive reverse callers across the call graph with `find_impact`, detect circular module dependencies with `find_cycles`, and inspect repository language/directory topology with `get_repo_overview`.
