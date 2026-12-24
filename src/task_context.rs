@@ -307,8 +307,13 @@ impl SourceBucket {
     }
 }
 
-/// Maximum entries contributed by one source bucket within a single file.
+/// Maximum entries contributed by one source bucket within a single file
+/// when the budget is tight.
 const MAX_PER_FILE_BUCKET: usize = 3;
+
+/// Maximum entries contributed by one source bucket within a single file
+/// when the ranked list comfortably fits within `max_tokens`.
+const MAX_PER_FILE_BUCKET_HEADROOM: usize = 5;
 
 struct CandidateRecord {
     file: String,
@@ -821,35 +826,58 @@ pub fn build_task_context(
             .then_with(|| a.symbol.cmp(&b.symbol))
     });
 
-    // Cap per-source contributions per file (max 3 same-file definitions,
-    // max 3 callers per file, max 3 callees per file).
-    let mut bucket_file_counts: HashMap<(u8, String), usize> = HashMap::new();
-    let mut ranked_entries: Vec<ContextEntry> = Vec::with_capacity(scored.len());
-    for (bucket, entry) in scored {
-        let capped = matches!(
-            bucket,
-            SourceBucket::SameFileDef
-                | SourceBucket::ScipCaller
-                | SourceBucket::Caller
-                | SourceBucket::Callee
-        );
-        if capped {
-            let key = (
-                if matches!(bucket, SourceBucket::ScipCaller | SourceBucket::Caller) {
-                    SourceBucket::Caller.priority()
-                } else {
-                    bucket.priority()
-                },
-                entry.file.clone(),
+    // Cap per-source contributions per file. Allow up to 5 per bucket when the
+    // resulting payload fits within `budget`; tighten to 3 only when it would
+    // otherwise exceed `budget`.
+    let apply_cap = |cap: usize| -> Vec<ContextEntry> {
+        let mut bucket_file_counts: HashMap<(u8, String), usize> = HashMap::new();
+        let mut out: Vec<ContextEntry> = Vec::with_capacity(scored.len());
+        for (bucket, entry) in &scored {
+            let capped = matches!(
+                bucket,
+                SourceBucket::SameFileDef
+                    | SourceBucket::ScipCaller
+                    | SourceBucket::Caller
+                    | SourceBucket::Callee
             );
-            let count = bucket_file_counts.entry(key).or_default();
-            if *count >= MAX_PER_FILE_BUCKET {
-                continue;
+            if capped {
+                let key = (
+                    if matches!(bucket, SourceBucket::ScipCaller | SourceBucket::Caller) {
+                        SourceBucket::Caller.priority()
+                    } else {
+                        bucket.priority()
+                    },
+                    entry.file.clone(),
+                );
+                let count = bucket_file_counts.entry(key).or_default();
+                if *count >= cap {
+                    continue;
+                }
+                *count += 1;
             }
-            *count += 1;
+            out.push(entry.clone());
         }
-        ranked_entries.push(entry);
-    }
+        out
+    };
+
+    let current_tokens = |p: &TaskContext| {
+        serde_json::to_string(p)
+            .map(|s| estimate_tokens(&s))
+            .unwrap_or(0)
+    };
+
+    let headroom_entries = apply_cap(MAX_PER_FILE_BUCKET_HEADROOM);
+    let probe = TaskContext {
+        summary: String::new(),
+        entries: headroom_entries.clone(),
+        suggested_next_tools: Vec::new(),
+        truncated: false,
+    };
+    let ranked_entries = if current_tokens(&probe) <= budget {
+        headroom_entries
+    } else {
+        apply_cap(MAX_PER_FILE_BUCKET)
+    };
 
     // Suggested follow-up tools based on what was found.
     let mut suggested_next_tools = Vec::new();
@@ -890,11 +918,6 @@ pub fn build_task_context(
         entries: Vec::new(),
         suggested_next_tools,
         truncated: false,
-    };
-    let current_tokens = |p: &TaskContext| {
-        serde_json::to_string(p)
-            .map(|s| estimate_tokens(&s))
-            .unwrap_or(0)
     };
     for entry in ranked_entries {
         payload.entries.push(entry);
@@ -1038,7 +1061,8 @@ mod tests {
             );
         }
 
-        // Per-file cap: at most 3 same_file_definition priors from src/core.rs.
+        // When budget has headroom, up to MAX_PER_FILE_BUCKET_HEADROOM (5)
+        // same_file_definition priors from src/core.rs are allowed.
         let same_file_count = ctx
             .entries
             .iter()
@@ -1049,8 +1073,8 @@ mod tests {
             })
             .count();
         assert!(
-            same_file_count <= MAX_PER_FILE_BUCKET,
-            "expected <= {MAX_PER_FILE_BUCKET} same_file_definition entries, got {same_file_count}: {:?}",
+            same_file_count <= MAX_PER_FILE_BUCKET_HEADROOM,
+            "expected <= {MAX_PER_FILE_BUCKET_HEADROOM} same_file_definition entries, got {same_file_count}: {:?}",
             ctx.entries
         );
 
