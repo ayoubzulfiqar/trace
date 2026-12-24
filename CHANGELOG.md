@@ -33,6 +33,14 @@ All notable changes to trace are documented here. The format follows [Keep a Cha
   - Made topology tools return an explicit local-daemon-required error in shared-graph connected mode.
   - Added deterministic tie-breaking plus 5-run determinism and non-git fallback tests in `tests/task_context.rs`.
   - Documented staleness threshold (`max_staleness_secs`, default `3600`s) in `docs/shared-graph.md`, `manifest_only` confidence semantics in `docs/topology.md`, and connected-mode tool availability in `docs/tools.md`.
+- **Follow-up — `get_task_context` ranking fix & re-benchmark:**
+  - Inverted `src/task_context.rs` scoring so graph evidence strictly outranks same-file priors: `scip_resolved` caller → `tree_sitter` caller → callee → importer / cross-repo def → exact symbol-name match → `same_file_definition` prior. Removed the `0.78` score for the first 12 symbols of a matched file and stopped `same_file_definition` entries from polluting `seed_symbols`.
+  - Added per-file source bucket caps (`MAX_PER_FILE_BUCKET = 3` for callers, callees, and same-file definitions) and strict top-down `max_tokens` budget filling (stops on first entry that exceeds budget, no backfilling).
+  - Benchmark results on unchanged `scripts/bench_discovery.sh` (6 packages, 16 files, 2,739 LOC, 20 tasks):
+    - **Before:** recall `37/63` (`58.7%`), agent total tokens `76,543 / 83,530` (`91.6%` of baseline, `+8.4%` reduction), MCP payload `42,408` vs `23,531` (`+80.2%`, `~2,120` avg/call).
+    - **After:** recall `55/63` (`87.3%`), agent total tokens `23,340 / 83,530` (`27.9%` of baseline, `+72.1%` reduction), MCP payload `9,902` vs `23,531` (`-57.9%`, `495` avg / `1,212` max per call).
+    - Residual gaps (8 missed ground-truth symbols across 4 tasks): 6 struct-field usage sites (call graph tracks function calls, not type-field references) and 2 `create_order` callees trimmed by the per-file cap.
+  - Added regression test `caller_outranks_same_file_helper_and_budget_stops_strictly` in `src/task_context.rs`.
 
 ## [2.9.0] — 2026-12-05
 
