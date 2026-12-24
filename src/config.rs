@@ -29,6 +29,9 @@ pub struct TopologyConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ScipConfig {
+    /// Merge persisted SCIP edges into queries. Note: SCIP ingest is manual-only
+    /// (`trace scip ingest <path> --lang <lang>`); the daemon watcher does not
+    /// auto-run external SCIP indexers on file edits.
     #[serde(default)]
     pub enabled: bool,
     /// Optional per-language indexer command (e.g. `typescript = "scip-typescript index"`).

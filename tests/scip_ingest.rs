@@ -102,6 +102,13 @@ fn scip_ingestion_prefers_scip_resolved_over_ambiguous_tree_sitter_overload() {
     let report = scip_ingest::ingest_scip_file(dir.path(), &scip_file, "typescript").unwrap();
     assert_eq!(report.edges_ingested, 1);
 
+    // Re-running ingest on the same .scip file must replace (not append) edges for that language.
+    let report2 = scip_ingest::ingest_scip_file(dir.path(), &scip_file, "typescript").unwrap();
+    assert_eq!(report2.edges_ingested, 1);
+    let store = trace::store::TraceStore::open(&dir.path().join(".trace/trace.db")).unwrap();
+    assert_eq!(store.load_scip_edges().unwrap().len(), 1);
+    drop(store);
+
     // Rebuild server (simulates fresh daemon start loading persisted SCIP edges).
     let server2 = Server::new(dir.path().to_path_buf());
     let mut session2 = init(&server2);

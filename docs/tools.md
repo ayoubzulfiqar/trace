@@ -97,7 +97,7 @@ Each caller carries a `confidence` and an additive `resolution_tier` (`"scip_res
 | `confidence: exact` | Name and receiver both match the qualified query |
 | `confidence: name` | The name matches, and the query did not ask for a particular type |
 | `confidence: possible` | Called through a receiver whose type is not statically known |
-| `resolution_tier: scip_resolved` | Compiler-verified edge ingested via `trace scip ingest` (ranked first) |
+| `resolution_tier: scip_resolved` | Compiler-verified edge ingested via `trace scip ingest` (ranked first). **Manual-only:** repeated ingests replace edges for that language idempotently; the daemon watcher does not auto-run external SCIP indexers on file edits. |
 | `resolution_tier: tree_sitter` | Default AST edge extracted by Tree-sitter |
 | `resolution_tier: manifest_only` | Edge inferred only from project manifest metadata |
 

@@ -109,6 +109,10 @@ enabled = false
 
 [scip]
 enabled = false
+# Note: SCIP ingestion is manual-only (`trace scip ingest <path> --lang <lang>`).
+# The daemon watcher re-merges persisted `scip_edges` on refresh but does NOT
+# automatically re-run external SCIP indexers on file edits.
+# Repeated ingests replace `scip_edges` for that language idempotently.
 # Optional per-language overrides:
 # [scip.indexer_command]
 # typescript = "scip-typescript index"
