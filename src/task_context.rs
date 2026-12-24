@@ -38,6 +38,10 @@ pub struct ContextEntry {
     pub kind: String,
     pub rationale: String,
     pub relevance_score: f64,
+    /// Confidence tier for entries derived from graph edges (`tree_sitter`,
+    /// `scip_resolved`, or `manifest_only`). Omitted for pure definitions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_tier: Option<String>,
 }
 
 /// Compact response payload for `get_task_context`.
@@ -270,6 +274,16 @@ struct CandidateRecord {
     reasons: Vec<String>,
     match_score: f64,
     degree: usize,
+    resolution_tier: Option<String>,
+}
+
+fn tier_priority(tier: &str) -> u8 {
+    match tier {
+        "scip_resolved" => 0,
+        "tree_sitter" => 1,
+        "manifest_only" => 2,
+        _ => 3,
+    }
 }
 
 fn record_key(file: &str, symbol: &str, line: usize) -> (String, String, usize) {
@@ -323,7 +337,8 @@ pub fn build_task_context(
                       kind: &str,
                       reason: String,
                       score: f64,
-                      degree: usize| {
+                      degree: usize,
+                      resolution_tier: Option<&str>| {
         if !in_scope(file) {
             return;
         }
@@ -332,6 +347,15 @@ pub fn build_task_context(
             Some(existing) => {
                 existing.match_score = existing.match_score.max(score);
                 existing.degree = existing.degree.max(degree);
+                if let Some(new_tier) = resolution_tier {
+                    let replace = match existing.resolution_tier.as_deref() {
+                        None => true,
+                        Some(old_tier) => tier_priority(new_tier) < tier_priority(old_tier),
+                    };
+                    if replace {
+                        existing.resolution_tier = Some(new_tier.to_string());
+                    }
+                }
                 if !existing.reasons.contains(&reason) {
                     existing.reasons.push(reason);
                 }
@@ -348,6 +372,7 @@ pub fn build_task_context(
                         reasons: vec![reason],
                         match_score: score,
                         degree,
+                        resolution_tier: resolution_tier.map(str::to_string),
                     },
                 );
             }
@@ -371,6 +396,7 @@ pub fn build_task_context(
                             format!("file matched `{fp}`"),
                             0.75,
                             deg,
+                            None,
                         );
                     }
                     for sym in indexed.facts.symbols.iter().take(12) {
@@ -386,6 +412,7 @@ pub fn build_task_context(
                             format!("defined in matched file `{fp}`"),
                             0.78,
                             sdeg,
+                            None,
                         );
                         matched_symbols.insert(q);
                     }
@@ -409,6 +436,7 @@ pub fn build_task_context(
                 format!("exact qualified match for `{qsym}`"),
                 1.0,
                 sdeg,
+                None,
             );
             matched_symbols.insert(q);
             matched_files.insert(sym.file.to_string());
@@ -459,6 +487,7 @@ pub fn build_task_context(
                 reason,
                 score,
                 sdeg,
+                None,
             );
             if exact || is_substr {
                 seed_symbols.push(q.clone());
@@ -492,6 +521,7 @@ pub fn build_task_context(
                                 format!("file path matches `{ident}`"),
                                 0.58,
                                 sdeg,
+                                None,
                             );
                             seed_symbols.push(q);
                         }
@@ -519,6 +549,7 @@ pub fn build_task_context(
                 format!("calls `{sym_name}`"),
                 0.62,
                 sdeg,
+                Some(edge.resolution_tier.as_str()),
             );
         }
         for edge in graph.find_callees(sym_name, None).into_iter().take(8) {
@@ -532,6 +563,7 @@ pub fn build_task_context(
                 format!("called by `{sym_name}`"),
                 0.50,
                 sdeg,
+                Some(edge.resolution_tier.as_str()),
             );
         }
     }
@@ -549,6 +581,7 @@ pub fn build_task_context(
                 format!("imports `{file}`"),
                 0.48,
                 deg,
+                Some("tree_sitter"),
             );
         }
     }
@@ -584,6 +617,7 @@ pub fn build_task_context(
                 reasons: vec!["high-centrality exported symbol in scope".to_string()],
                 match_score: 0.35,
                 degree: sdeg,
+                resolution_tier: None,
             });
         }
     }
@@ -642,6 +676,7 @@ pub fn build_task_context(
                 kind: rec.kind,
                 rationale: reasons.join("; "),
                 relevance_score: rounded,
+                resolution_tier: rec.resolution_tier,
             }
         })
         .collect();

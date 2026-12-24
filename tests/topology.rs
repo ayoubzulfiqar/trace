@@ -100,6 +100,7 @@ fn topology_mcp_tools_respect_flag_and_find_cross_repo_callers() {
     assert_eq!(hit["line"], 3);
     assert_eq!(hit["caller"], "bill");
     assert_eq!(hit["confidence"], "manifest_linked");
+    assert_eq!(hit["resolution_tier"], "tree_sitter");
 
     let (impact, err) = call_tool(
         &server,
@@ -108,6 +109,14 @@ fn topology_mcp_tools_respect_flag_and_find_cross_repo_callers() {
         json!({ "symbol": "calculate_tax" }),
     );
     assert!(!err, "{impact}");
+    assert_eq!(
+        impact["callers"][0]["resolution_tier"], "tree_sitter",
+        "{impact}"
+    );
+    assert_eq!(
+        impact["dependency_edges"][0]["resolution_tier"], "manifest_only",
+        "{impact}"
+    );
     let impacted: Vec<&str> = impact["impacted_projects"]
         .as_array()
         .unwrap()

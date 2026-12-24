@@ -232,6 +232,12 @@ pub struct DependencyEdge {
     pub dep_name: String,
     pub source_manifest: String,
     pub confidence: String,
+    #[serde(default = "default_manifest_tier")]
+    pub resolution_tier: String,
+}
+
+fn default_manifest_tier() -> String {
+    "manifest_only".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -592,12 +598,14 @@ impl TopologyStore {
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
+                let confidence: String = r.get(4)?;
                 Ok(DependencyEdge {
                     from_project: r.get(0)?,
                     to_project: r.get(1)?,
                     dep_name: r.get(2)?,
                     source_manifest: r.get(3)?,
-                    confidence: r.get(4)?,
+                    resolution_tier: confidence.clone(),
+                    confidence,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -846,6 +854,7 @@ pub fn resolve_manifest_dependencies(projects: &[(String, PathBuf)]) -> Vec<Depe
                 dep_name: dep.to_string(),
                 source_manifest: manifest.to_string(),
                 confidence: "manifest_only".to_string(),
+                resolution_tier: "manifest_only".to_string(),
             });
         }
     };

@@ -133,6 +133,15 @@ pub fn generate_pdf() {}
             .as_str()
             .unwrap_or("")
             .contains("architectural rule")));
+    // Edge-derived entries carry resolution_tier additively.
+    let edge_entries: Vec<&Value> = entries
+        .iter()
+        .filter(|e| matches!(e["kind"].as_str(), Some("caller" | "callee" | "importer")))
+        .collect();
+    assert!(!edge_entries.is_empty());
+    for e in edge_entries {
+        assert_eq!(e["resolution_tier"], "tree_sitter", "{e}");
+    }
 
     // Compare against concatenating individual discovery tool responses.
     let mut combined_bytes = 0usize;
