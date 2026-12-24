@@ -316,7 +316,7 @@ const MAX_PER_FILE_BUCKET: usize = 3;
 
 /// Maximum entries contributed by one source bucket within a single file
 /// when the ranked list comfortably fits within `max_tokens`.
-const MAX_PER_FILE_BUCKET_HEADROOM: usize = 5;
+const MAX_PER_FILE_BUCKET_HEADROOM: usize = 6;
 
 struct CandidateRecord {
     file: String,
