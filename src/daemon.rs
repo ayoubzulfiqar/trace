@@ -389,6 +389,13 @@ mod unix {
                     std::thread::sleep(interval);
                     if watch_active.load(Ordering::SeqCst) > 0 {
                         let _ = watch_server.ensure_index(Refresh::IfStale);
+                        let watch_root = watch_server.root();
+                        if crate::config::TraceConfig::load(watch_root)
+                            .is_ok_and(|c| c.topology.enabled)
+                            && crate::topology::TopologyManifest::path(watch_root).is_file()
+                        {
+                            let _ = crate::topology::scan_topology(watch_root);
+                        }
                     }
                 });
         }

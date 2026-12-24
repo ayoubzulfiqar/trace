@@ -658,6 +658,33 @@ static TOOLS: &[ToolSpec] = &[
         handler: tool_get_task_context,
     },
     ToolSpec {
+        name: "list_projects",
+        title: "List topology projects",
+        description: "List projects registered in .trace/topology.json with index freshness and symbol counts. Requires `[topology] enabled = true` in .trace/config.toml.",
+        read_only: true,
+        idempotent: true,
+        schema: schema_empty,
+        handler: tool_list_projects,
+    },
+    ToolSpec {
+        name: "find_cross_repo_callers",
+        title: "Find cross-repo callers",
+        description: "Find callers of a symbol across all projects indexed in .trace/topology.sqlite. Requires `[topology] enabled = true` in .trace/config.toml.",
+        read_only: true,
+        idempotent: true,
+        schema: schema_find_cross_repo_callers,
+        handler: tool_find_cross_repo_callers,
+    },
+    ToolSpec {
+        name: "get_cross_repo_impact",
+        title: "Cross-repo impact",
+        description: "Compute transitive impact of changing a symbol across registered projects using call edges and manifest dependencies. Requires `[topology] enabled = true` in .trace/config.toml.",
+        read_only: true,
+        idempotent: true,
+        schema: schema_get_cross_repo_impact,
+        handler: tool_get_cross_repo_impact,
+    },
+    ToolSpec {
         name: "eval_plan",
         title: "Evaluate change plan",
         description: "Check files you intend to create or modify against the project's architectural rules (.architectural-rules.json/.yaml or trace.toml). Pass paths, or {path, content} objects to check proposed content. Returns violations and whether the plan is allowed.",
@@ -989,6 +1016,27 @@ fn schema_get_task_context() -> Value {
             "max_tokens": { "type": "integer", "minimum": 64, "maximum": 32000, "default": 2000, "description": "Approximate token budget for the returned JSON payload" },
         },
         "required": ["task_description"],
+    })
+}
+
+fn schema_find_cross_repo_callers() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "symbol": { "type": "string", "description": "Symbol name (optionally qualified) to search across repositories" },
+            "project": { "type": "string", "description": "Optional defining project name to scope definition lookup" },
+        },
+        "required": ["symbol"],
+    })
+}
+
+fn schema_get_cross_repo_impact() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "symbol": { "type": "string", "description": "Symbol name whose cross-repo impact to compute" },
+        },
+        "required": ["symbol"],
     })
 }
 
@@ -1495,6 +1543,35 @@ fn tool_get_task_context(s: &Server, _: &Session, a: &Args) -> ToolResult {
         max_tokens,
     );
     serde_json::to_value(ctx).map_err(|e| e.to_string())
+}
+
+fn tool_list_projects(s: &Server, _: &Session, _: &Args) -> ToolResult {
+    crate::topology::require_enabled(&s.root)?;
+    let store = crate::topology::TopologyStore::open_for_root(&s.root)?;
+    let projects = store.list_projects(&s.root)?;
+    Ok(json!({ "total": projects.len(), "projects": projects }))
+}
+
+fn tool_find_cross_repo_callers(s: &Server, _: &Session, a: &Args) -> ToolResult {
+    crate::topology::require_enabled(&s.root)?;
+    let symbol = a.required_str("symbol")?.trim();
+    let project = a.opt_str("project")?;
+    let store = crate::topology::TopologyStore::open_for_root(&s.root)?;
+    let (definitions, callers) = store.find_cross_repo_callers(symbol, project)?;
+    Ok(json!({
+        "symbol": symbol,
+        "definitions": definitions,
+        "total": callers.len(),
+        "callers": callers,
+    }))
+}
+
+fn tool_get_cross_repo_impact(s: &Server, _: &Session, a: &Args) -> ToolResult {
+    crate::topology::require_enabled(&s.root)?;
+    let symbol = a.required_str("symbol")?.trim();
+    let store = crate::topology::TopologyStore::open_for_root(&s.root)?;
+    let report = store.get_cross_repo_impact(symbol)?;
+    serde_json::to_value(report).map_err(|e| e.to_string())
 }
 
 fn list_resources() -> Vec<Value> {

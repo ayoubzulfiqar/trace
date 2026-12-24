@@ -36,6 +36,7 @@ pub mod setup;
 pub mod store;
 pub mod structural;
 pub mod task_context;
+pub mod topology;
 pub mod tree_sitter_detector;
 
 /// Bump to invalidate every cached extraction (a changed extractor = a changed

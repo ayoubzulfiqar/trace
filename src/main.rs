@@ -152,6 +152,11 @@ enum Commands {
         #[command(subcommand)]
         action: ServiceAction,
     },
+    /// Cross-repo topology indexing (.trace/topology.json and .trace/topology.sqlite)
+    Topology {
+        #[command(subcommand)]
+        action: TopologyAction,
+    },
     /// Print a shell completion script (bash, zsh, fish, elvish, powershell)
     Completions {
         /// Target shell
@@ -228,6 +233,28 @@ enum ServiceAction {
     Status {
         /// Project root (default: discovered from the current directory)
         root: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum TopologyAction {
+    /// Scaffold .trace/topology.json by detecting root markers in sibling directories
+    Init {
+        /// Workspace root (default: discovered from the current directory)
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Index all registered projects into .trace/topology.sqlite
+    Scan {
+        /// Workspace root (default: discovered from the current directory)
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -373,6 +400,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
             ServiceAction::Install { root } => trace::service::install(&resolve_root(root)?)?,
             ServiceAction::Uninstall { root } => trace::service::uninstall(&resolve_root(root)?)?,
             ServiceAction::Status { root } => trace::service::status(&resolve_root(root)?)?,
+        },
+        Commands::Topology { action } => match action {
+            TopologyAction::Init { root, json } => {
+                return topology_init(resolve_root(root)?, json)
+            }
+            TopologyAction::Scan { root, json } => {
+                return topology_scan(resolve_root(root)?, json)
+            }
         },
         Commands::Completions { shell } => {
             clap_complete::generate(shell, &mut Cli::command(), "trace", &mut std::io::stdout());
@@ -928,6 +963,51 @@ fn init_cmd(root: PathBuf, dry_run: bool, as_json: bool) -> Result<ExitCode> {
             result["project_rules_change"].as_str().unwrap_or("")
         );
         println!("  Next: run `trace setup` to register trace with your installed AI agents.");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn topology_init(root: PathBuf, as_json: bool) -> Result<ExitCode> {
+    let (path, manifest) = trace::topology::init_topology(&root).map_err(anyhow::Error::msg)?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "path": path.display().to_string(),
+                "manifest": manifest,
+            }))?
+        );
+    } else {
+        println!(
+            "Wrote {} with {} project(s):",
+            path.display(),
+            manifest.projects.len()
+        );
+        for p in &manifest.projects {
+            let marker = p.root_marker.as_deref().unwrap_or("none");
+            println!("  - {} ({}) [{}]", p.name, p.path, marker);
+        }
+        println!("Enable with `[topology] enabled = true` in .trace/config.toml, then run `trace topology scan`.");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn topology_scan(root: PathBuf, as_json: bool) -> Result<ExitCode> {
+    let stats = trace::topology::scan_topology(&root).map_err(anyhow::Error::msg)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&stats)?);
+    } else {
+        println!(
+            "Topology scan complete: {} project(s) scanned ({} missing), {} files ({} updated, {} removed), {} symbols, {} call edges, {} dependency edges",
+            stats.projects_scanned,
+            stats.projects_missing,
+            stats.files_total,
+            stats.files_updated,
+            stats.files_removed,
+            stats.symbols_total,
+            stats.call_edges_total,
+            stats.dependency_edges
+        );
     }
     Ok(ExitCode::SUCCESS)
 }
