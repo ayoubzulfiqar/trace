@@ -988,4 +988,82 @@ mod tests {
         let small_len = serde_json::to_string(&small).unwrap().len();
         assert!(small_len < full_len, "expected smaller output: {small_len} vs {full_len}");
     }
+
+    #[test]
+    fn caller_outranks_same_file_helper_and_budget_stops_strictly() {
+        let dir = TempDir::new().unwrap();
+        let write = |rel: &str, content: &str| {
+            let p = dir.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, content).unwrap();
+        };
+        write(
+            "src/core.rs",
+            "pub fn helper_c() {}\npub fn helper_d() {}\npub fn helper_e() {}\npub fn helper_f() {}\npub fn target_a() {}\n",
+        );
+        write(
+            "src/consumer.rs",
+            "use crate::core::target_a;\npub fn caller_b() { target_a(); }\n",
+        );
+
+        let (graph, _) = scan_repo(dir.path());
+        let ctx = build_task_context(
+            dir.path(),
+            &graph,
+            "update target_a in src/core.rs",
+            None,
+            Some(2000),
+        );
+
+        let idx_b = ctx
+            .entries
+            .iter()
+            .position(|e| e.symbol == "caller_b")
+            .expect("caller_b should be present");
+        let idx_a = ctx
+            .entries
+            .iter()
+            .position(|e| e.symbol == "target_a")
+            .expect("target_a should be present");
+        assert!(
+            idx_b < idx_a,
+            "caller_b ({idx_b}) must outrank exact match target_a ({idx_a}): {:?}",
+            ctx.entries
+        );
+        if let Some(idx_c) = ctx.entries.iter().position(|e| e.symbol == "helper_c") {
+            assert!(
+                idx_b < idx_c && idx_a < idx_c,
+                "caller_b ({idx_b}) and target_a ({idx_a}) must outrank same-file helper_c ({idx_c}): {:?}",
+                ctx.entries
+            );
+        }
+
+        // Per-file cap: at most 3 same_file_definition priors from src/core.rs.
+        let same_file_count = ctx
+            .entries
+            .iter()
+            .filter(|e| {
+                e.file == "src/core.rs"
+                    && e.rationale.contains("same_file_definition")
+                    && !e.rationale.contains("exact match")
+            })
+            .count();
+        assert!(
+            same_file_count <= MAX_PER_FILE_BUCKET,
+            "expected <= {MAX_PER_FILE_BUCKET} same_file_definition entries, got {same_file_count}: {:?}",
+            ctx.entries
+        );
+
+        // Strict top-down truncation: tight budget keeps caller_b and never backfills helper_c.
+        let tight = build_task_context(
+            dir.path(),
+            &graph,
+            "update target_a in src/core.rs",
+            None,
+            Some(140),
+        );
+        assert!(tight.truncated);
+        assert_eq!(tight.entries[0].symbol, "caller_b");
+        assert!(!tight.entries.iter().any(|e| e.symbol == "helper_c"));
+    }
 }
