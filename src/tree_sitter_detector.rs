@@ -1,11 +1,10 @@
-//! Language registry — the single source of truth mapping file extensions to
-//! tree-sitter grammars. The scanner, the extractors, and the MCP tools all
-//! consult this table, so "supported" means exactly one thing everywhere.
+//! Language registry — delegates to [`crate::lang_plugin::registry()`] so the
+//! scanner, extractors, and MCP tools share one source of truth.
 //!
-//! Adding a language is one [`Spec`] row plus a visitor in
-//! [`crate::structural`]; everything else (scanning, stats, tool errors,
-//! completions) follows from the table.
+//! Adding a language means registering a [`crate::lang_plugin::LanguagePlugin`]
+//! and adding its AST visitor in [`crate::structural`].
 
+use crate::lang_plugin::registry;
 use serde::{Deserialize, Serialize};
 use tree_sitter::Language;
 
@@ -31,65 +30,8 @@ pub enum Lang {
     Dart,
     Elixir,
     Lua,
+    Terraform,
 }
-
-/// One row of the registry.
-struct Spec {
-    lang: Lang,
-    /// Human-readable name, also the key in index statistics.
-    name: &'static str,
-    /// Extensions, lowercase and without the dot.
-    exts: &'static [&'static str],
-    /// Whole file names that imply this language whatever their extension.
-    filenames: &'static [&'static str],
-    /// Separator between a container and its member in qualified names.
-    sep: &'static str,
-    grammar: fn() -> Language,
-}
-
-/// The registry. Order is display order.
-#[rustfmt::skip]
-const SPECS: &[Spec] = &[
-    Spec { lang: Lang::Rust, name: "Rust", exts: &["rs"], filenames: &[], sep: "::",
-           grammar: || tree_sitter_rust::LANGUAGE.into() },
-    Spec { lang: Lang::Python, name: "Python", exts: &["py", "pyi"], filenames: &[], sep: ".",
-           grammar: || tree_sitter_python::LANGUAGE.into() },
-    Spec { lang: Lang::TypeScript, name: "TypeScript", exts: &["ts", "mts", "cts"], filenames: &[], sep: ".",
-           grammar: || tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into() },
-    Spec { lang: Lang::Tsx, name: "TSX", exts: &["tsx"], filenames: &[], sep: ".",
-           grammar: || tree_sitter_typescript::LANGUAGE_TSX.into() },
-    Spec { lang: Lang::JavaScript, name: "JavaScript", exts: &["js", "jsx", "mjs", "cjs"], filenames: &[], sep: ".",
-           grammar: || tree_sitter_javascript::LANGUAGE.into() },
-    Spec { lang: Lang::Go, name: "Go", exts: &["go"], filenames: &[], sep: ".",
-           grammar: || tree_sitter_go::LANGUAGE.into() },
-    Spec { lang: Lang::Java, name: "Java", exts: &["java"], filenames: &[], sep: ".",
-           grammar: || tree_sitter_java::LANGUAGE.into() },
-    Spec { lang: Lang::C, name: "C", exts: &["c"], filenames: &[], sep: "::",
-           grammar: || tree_sitter_c::LANGUAGE.into() },
-    // `.h` belongs to the C++ grammar: it accepts C, so a C++ header parses
-    // correctly and a C header loses nothing.
-    Spec { lang: Lang::Cpp, name: "C++", exts: &["cpp", "cc", "cxx", "c++", "hpp", "hh", "hxx", "h"], filenames: &[], sep: "::",
-           grammar: || tree_sitter_cpp::LANGUAGE.into() },
-    Spec { lang: Lang::CSharp, name: "C#", exts: &["cs"], filenames: &[], sep: ".",
-           grammar: || tree_sitter_c_sharp::LANGUAGE.into() },
-    Spec { lang: Lang::Ruby, name: "Ruby", exts: &["rb", "rake", "gemspec"],
-           filenames: &["Rakefile", "Gemfile", "Guardfile", "Capfile", "Vagrantfile", "Podfile", "Brewfile"],
-           sep: "#", grammar: || tree_sitter_ruby::LANGUAGE.into() },
-    Spec { lang: Lang::Php, name: "PHP", exts: &["php", "phtml"], filenames: &[], sep: "::",
-           grammar: || tree_sitter_php::LANGUAGE_PHP.into() },
-    Spec { lang: Lang::Kotlin, name: "Kotlin", exts: &["kt", "kts"], filenames: &[], sep: ".",
-           grammar: || tree_sitter_kotlin_ng::LANGUAGE.into() },
-    Spec { lang: Lang::Swift, name: "Swift", exts: &["swift"], filenames: &[], sep: ".",
-           grammar: || tree_sitter_swift::LANGUAGE.into() },
-    Spec { lang: Lang::Scala, name: "Scala", exts: &["scala", "sc"], filenames: &[], sep: ".",
-           grammar: || tree_sitter_scala::LANGUAGE.into() },
-    Spec { lang: Lang::Dart, name: "Dart", exts: &["dart"], filenames: &[], sep: ".",
-           grammar: || tree_sitter_dart::LANGUAGE.into() },
-    Spec { lang: Lang::Elixir, name: "Elixir", exts: &["ex", "exs"], filenames: &[], sep: ".",
-           grammar: || tree_sitter_elixir::LANGUAGE.into() },
-    Spec { lang: Lang::Lua, name: "Lua", exts: &["lua"], filenames: &[], sep: ".",
-           grammar: || tree_sitter_lua::LANGUAGE.into() },
-];
 
 /// Every supported language, in display order.
 pub const ALL: &[Lang] = &[
@@ -111,62 +53,46 @@ pub const ALL: &[Lang] = &[
     Lang::Dart,
     Lang::Elixir,
     Lang::Lua,
+    Lang::Terraform,
 ];
 
 impl Lang {
-    fn spec(self) -> &'static Spec {
-        // The table is tiny and `spec_table_covers_every_language` proves the
-        // lookup never fails.
-        SPECS
-            .iter()
-            .find(|s| s.lang == self)
-            .expect("every Lang has a registry row")
-    }
-
     /// Map a file extension (case-insensitive, without the dot) to a language.
     pub fn from_ext(ext: &str) -> Option<Lang> {
-        SPECS
-            .iter()
-            .find(|s| s.exts.iter().any(|e| e.eq_ignore_ascii_case(ext)))
-            .map(|s| s.lang)
+        registry().by_ext(ext).map(|p| p.lang())
     }
 
     /// Map a path (relative or absolute) to a language: by whole file name
     /// first (`Rakefile`), then by extension.
     pub fn from_path(path: &str) -> Option<Lang> {
-        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-        if let Some(spec) = SPECS.iter().find(|s| s.filenames.contains(&name)) {
-            return Some(spec.lang);
-        }
-        let (_, ext) = name.rsplit_once('.')?;
-        Lang::from_ext(ext)
+        registry().by_path(path).map(|p| p.lang())
     }
 
     /// File extensions handled by this language.
     pub fn extensions(self) -> &'static [&'static str] {
-        self.spec().exts
+        registry().by_lang(self).extensions()
     }
 
     /// Whole file names handled by this language.
     pub fn filenames(self) -> &'static [&'static str] {
-        self.spec().filenames
+        registry().by_lang(self).filenames()
     }
 
     /// Human-readable language name.
     pub fn name(self) -> &'static str {
-        self.spec().name
+        registry().by_lang(self).name()
     }
 
     /// The tree-sitter grammar for this language.
     pub fn grammar(self) -> Language {
-        (self.spec().grammar)()
+        registry().by_lang(self).grammar()
     }
 
     /// Separator used when qualifying a member with its container
     /// (`Type::method` in Rust, `Class.method` elsewhere). Queries accept
     /// either — see [`crate::structural::normalize_qualified`].
     pub fn scope_separator(self) -> &'static str {
-        self.spec().sep
+        registry().by_lang(self).scope_separator()
     }
 
     /// Is this one of the ECMAScript dialects?
@@ -188,12 +114,18 @@ pub fn is_supported_ext(ext: &str) -> bool {
 
 /// Every whole file name that implies a language.
 pub fn supported_filenames() -> impl Iterator<Item = &'static str> {
-    SPECS.iter().flat_map(|s| s.filenames.iter().copied())
+    registry()
+        .all()
+        .iter()
+        .flat_map(|p| p.filenames().iter().copied())
 }
 
 /// Every supported extension, flattened.
 pub fn supported_extensions() -> impl Iterator<Item = &'static str> {
-    SPECS.iter().flat_map(|s| s.exts.iter().copied())
+    registry()
+        .all()
+        .iter()
+        .flat_map(|p| p.extensions().iter().copied())
 }
 
 #[cfg(test)]
@@ -227,6 +159,9 @@ mod tests {
         assert_eq!(Lang::from_ext("ex"), Some(Lang::Elixir));
         assert_eq!(Lang::from_ext("exs"), Some(Lang::Elixir));
         assert_eq!(Lang::from_ext("lua"), Some(Lang::Lua));
+        assert_eq!(Lang::from_ext("tf"), Some(Lang::Terraform));
+        assert_eq!(Lang::from_ext("hcl"), Some(Lang::Terraform));
+        assert_eq!(Lang::from_ext("tfvars"), Some(Lang::Terraform));
     }
 
     #[test]
@@ -234,6 +169,7 @@ mod tests {
         assert_eq!(Lang::from_ext("RS"), Some(Lang::Rust));
         assert_eq!(Lang::from_path("src/App.TSX"), Some(Lang::Tsx));
         assert_eq!(Lang::from_path("Main.Java"), Some(Lang::Java));
+        assert_eq!(Lang::from_path("infra/main.TF"), Some(Lang::Terraform));
     }
 
     #[test]
@@ -271,10 +207,10 @@ mod tests {
 
     #[test]
     fn spec_table_covers_every_language() {
-        assert_eq!(SPECS.len(), ALL.len(), "SPECS and ALL disagree");
+        assert_eq!(registry().all().len(), ALL.len(), "registry and ALL disagree");
         for lang in ALL {
             assert_eq!(
-                SPECS.iter().filter(|s| s.lang == *lang).count(),
+                registry().all().iter().filter(|p| p.lang() == *lang).count(),
                 1,
                 "{lang} must have exactly one registry row"
             );

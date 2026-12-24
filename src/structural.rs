@@ -655,6 +655,7 @@ impl<'a> Extractor<'a> {
                         Lang::Dart => self.visit_dart(node, &mut q),
                         Lang::Elixir => self.visit_elixir(node, &mut q),
                         Lang::Lua => self.visit_lua(node, &mut q),
+                        Lang::Terraform => self.visit_terraform(node, &mut q),
                     }
                     stack.extend(scheduled.drain(..).rev());
                 }
@@ -3432,6 +3433,109 @@ impl<'a> Extractor<'a> {
 
     // ── Lua ────────────────────────────────────────────────────────────────
 
+    fn visit_terraform<'t>(&mut self, node: Node<'t>, q: &mut Queue<'_, 't>) {
+        match node.kind() {
+            "block" => {
+                let mut cursor = node.walk();
+                let mut block_type = "";
+                let mut labels: Vec<String> = Vec::new();
+                let mut body_node = None;
+                for child in node.named_children(&mut cursor) {
+                    match child.kind() {
+                        "identifier" if block_type.is_empty() => {
+                            block_type = self.text(child);
+                        }
+                        "string_lit" => {
+                            let raw = self.text(child).trim_matches('"').to_string();
+                            labels.push(raw);
+                        }
+                        "body" => {
+                            body_node = Some(child);
+                        }
+                        _ => {}
+                    }
+                }
+                let (sym_kind, sym_name, caller_label) = match (block_type, labels.as_slice()) {
+                    ("resource", [rtype, rname]) => (
+                        Some(SymbolKind::Struct),
+                        format!("{rtype}.{rname}"),
+                        format!("{rtype}.{rname}"),
+                    ),
+                    ("data", [dtype, dname]) => (
+                        Some(SymbolKind::Struct),
+                        format!("data.{dtype}.{dname}"),
+                        format!("data.{dtype}.{dname}"),
+                    ),
+                    ("module", [mname]) => (
+                        Some(SymbolKind::Module),
+                        format!("module.{mname}"),
+                        format!("module.{mname}"),
+                    ),
+                    ("variable", [vname]) => (
+                        Some(SymbolKind::Variable),
+                        format!("var.{vname}"),
+                        format!("var.{vname}"),
+                    ),
+                    ("output", [oname]) => (
+                        Some(SymbolKind::Constant),
+                        format!("output.{oname}"),
+                        format!("output.{oname}"),
+                    ),
+                    ("locals", _) => (None, String::new(), "locals".to_string()),
+                    _ => (None, String::new(), String::new()),
+                };
+                if let Some(kind) = sym_kind {
+                    self.push_symbol(node, node, &sym_name, kind, true, None);
+                }
+                if let Some(body) = body_node {
+                    if !caller_label.is_empty() {
+                        self.enter_callable(caller_label, q, |q| q.children(body));
+                    } else {
+                        q.children(body);
+                    }
+                }
+            }
+            "attribute" if self.callers.last().is_some_and(|c| c.starts_with("module.")) => {
+                let is_source = node
+                    .named_child(0)
+                    .is_some_and(|k| self.text(k).trim() == "source");
+                if is_source {
+                    if let Some(val_node) = node.named_child(1) {
+                        let raw = self.text(val_node).trim().trim_matches('"');
+                        if !raw.is_empty() {
+                            self.push_import(node, raw, Vec::new());
+                        }
+                    }
+                } else {
+                    q.children(node);
+                }
+            }
+            "expression" => {
+                // Capture HCL traversals like `aws_s3_bucket.logs.arn`, `var.region`, `module.vpc.id`.
+                let raw = self.text(node).trim();
+                let mut cursor = node.walk();
+                let (first_is_var, has_get_attr) = {
+                    let mut children = node.named_children(&mut cursor);
+                    let first = children
+                        .next()
+                        .is_some_and(|c| c.kind() == "variable_expr");
+                    let attr = children.any(|c| c.kind() == "get_attr");
+                    (first, attr)
+                };
+                if first_is_var && has_get_attr && !raw.contains('\n') && !raw.contains(' ') {
+                    if let Some((qual, leaf)) = raw.rsplit_once('.') {
+                        if !qual.is_empty() && !leaf.is_empty() {
+                            self.push_call(node, leaf, Some(qual));
+                        }
+                    }
+                    return;
+                }
+                q.children(node);
+            }
+            _ => q.children(node),
+        }
+    }
+
     fn visit_lua<'t>(&mut self, node: Node<'t>, q: &mut Queue<'_, 't>) {
         match node.kind() {
             "function_declaration" => {
@@ -4810,7 +4914,14 @@ fn extract_routes(lang: Lang, rel: &Arc<str>, text: &str, routes: &mut Vec<Route
         // have no dominant in-source convention to key on: Scala and Dart
         // declare routes in configuration or not at all, and Lua's web
         // frameworks share no shape.
-        Lang::Java | Lang::CSharp | Lang::C | Lang::Cpp | Lang::Scala | Lang::Dart | Lang::Lua => {}
+        Lang::Java
+        | Lang::CSharp
+        | Lang::C
+        | Lang::Cpp
+        | Lang::Scala
+        | Lang::Dart
+        | Lang::Lua
+        | Lang::Terraform => {}
     }
 }
 
@@ -6996,6 +7107,7 @@ impl<'g> Resolver<'g> {
             Lang::Dart => self.resolve_dart(&imp.from_file, &imp.to_module),
             Lang::Elixir => self.resolve_elixir(&imp.to_module),
             Lang::Lua => self.resolve_lua(&imp.from_file, &imp.to_module),
+            Lang::Terraform => None,
         }
     }
 
