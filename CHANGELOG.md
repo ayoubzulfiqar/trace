@@ -26,7 +26,7 @@ All notable changes to trace are documented here. The format follows [Keep a Cha
   - Added `trace publish`, `trace connect <location>`, and `trace disconnect` (`src/shared_graph.rs`) using portable SQLite snapshots (`VACUUM INTO`) + `manifest.json`, read-only serving (`SQLITE_OPEN_READ_ONLY`), shared-token auth check, and staleness fallback to local indexing.
   - Added `docs/shared-graph.md` and `tests/shared_graph.rs`.
 - **Follow-up — benchmark validation & integration hardening:**
-  - Replaced `scripts/bench_discovery.sh` with a 6-package, 16-file (2,739 LOC), 20-task harness reporting ground-truth recall, MCP payload tokens, and simulated agent total turn tokens (including follow-up `Read` calls). Measured baseline: recall `37/63` (`58.7%`), MCP tokens `23,531 -> 42,408` (`-80.2%`), agent total tokens `83,530 -> 76,543` (`+8.4%` reduction), exposing that same-file helper symbols currently crowd out cross-package callers under the 2,000-token budget.
+  - Replaced `scripts/bench_discovery.sh` with a 6-package, 16-file (2,739 LOC), 20-task harness reporting ground-truth recall, MCP payload tokens, and simulated agent total turn tokens (including follow-up `Read` calls). Measured baseline: recall `37/63` (`58.7%`), MCP tokens `23,531 -> 42,408` (`80.2% larger`), agent total tokens `83,530 -> 76,543` (`8.4% smaller`), exposing that same-file helper symbols currently crowd out cross-package callers under the 2,000-token budget.
   - Confirmed and tested idempotent replace-per-language SCIP ingest (`DELETE ... WHERE language = ?` inside transaction) and documented that SCIP ingest is manual-only (daemon does not auto-run external indexers).
   - Propagated `resolution_tier` additively into `get_task_context` edge entries and `get_cross_repo_impact` `dependency_edges`.
   - Integrated `get_task_context` with `.trace/topology.sqlite` when `[topology] enabled = true` (including cross-repo definitions, callers, and `get_cross_repo_impact` hint).
@@ -37,9 +37,10 @@ All notable changes to trace are documented here. The format follows [Keep a Cha
   - Inverted `src/task_context.rs` scoring so graph evidence strictly outranks same-file priors: `scip_resolved` caller → `tree_sitter` caller → callee → importer / cross-repo def → exact symbol-name match → `same_file_definition` prior. Removed the `0.78` score for the first 12 symbols of a matched file and stopped `same_file_definition` entries from polluting `seed_symbols`.
   - Added per-file source bucket caps (`MAX_PER_FILE_BUCKET = 3` for callers, callees, and same-file definitions) and strict top-down `max_tokens` budget filling (stops on first entry that exceeds budget, no backfilling).
   - Benchmark results on unchanged `scripts/bench_discovery.sh` (6 packages, 16 files, 2,739 LOC, 20 tasks):
-    - **Before:** recall `37/63` (`58.7%`), agent total tokens `76,543 / 83,530` (`91.6%` of baseline, `+8.4%` reduction), MCP payload `42,408` vs `23,531` (`+80.2%`, `~2,120` avg/call).
-    - **After:** recall `55/63` (`87.3%`), agent total tokens `23,340 / 83,530` (`27.9%` of baseline, `+72.1%` reduction), MCP payload `9,902` vs `23,531` (`-57.9%`, `495` avg / `1,212` max per call).
-    - Residual gaps (8 missed ground-truth symbols across 4 tasks): 6 struct-field usage sites (call graph tracks function calls, not type-field references) and 2 `create_order` callees trimmed by the per-file cap.
+    - **Before:** recall `37/63` (`58.7%`), agent total tokens `76,543 / 83,530` (`91.6%` of baseline, `8.4% smaller`), MCP payload `42,408` vs `23,531` (`80.2% larger`, `~2,120` avg/call).
+    - **After ranking fix:** recall `55/63` (`87.3%`), agent total tokens `23,340 / 83,530` (`27.9%` of baseline, `72.1% smaller`), MCP payload `9,902` vs `23,531` (`57.9% smaller`, `495` avg / `1,212` max per call).
+    - **After budget-aware cap (5 when headroom, 3 when tight):** recall `56/63` (`88.9%`), agent total tokens `24,558 / 83,530` (`29.4%` of baseline, `70.6% smaller`), MCP payload `12,306` vs `23,531` (`47.7% smaller`, `615` avg / `1,320` max per call).
+    - **After type/field reference tracking (`field_reference` bucket):** recall `62/63` (`98.4%`, all 3 struct-field tasks at `100%`), agent total tokens `19,353 / 83,530` (`23.2%` of baseline, `76.8% smaller`), MCP payload `13,058` vs `23,531` (`44.5% smaller`, `653` avg / `1,320` max per call). Only residual miss: `send_order_confirmation` (6th callee in `create_order`).
   - Added regression test `caller_outranks_same_file_helper_and_budget_stops_strictly` in `src/task_context.rs`.
 
 ## [2.9.0] — 2026-12-05

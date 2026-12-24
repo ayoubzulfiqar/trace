@@ -590,13 +590,19 @@ for label, desc, sym, tfile, gt in tasks:
     print(f"{label:<28} {recall_str:>6} {ctx_mcp_tok:>9} {ind_mcp_tok:>9} {agt_ctx_tok:>9} {agt_ind_tok:>9}")
 
 print("-" * 77)
-mcp_pct = (1.0 - (tot_mcp_ctx / tot_mcp_ind)) * 100.0 if tot_mcp_ind else 0.0
-agt_pct = (1.0 - (tot_agt_ctx / tot_agt_ind)) * 100.0 if tot_agt_ind else 0.0
+def fmt_delta(before: int, after: int) -> str:
+    if before == 0:
+        return "n/a"
+    pct = ((after - before) / before) * 100.0
+    if pct <= 0:
+        return f"{abs(pct):.1f}% smaller"
+    return f"{pct:.1f}% larger"
+
 recall_pct = (tot_hits / tot_gt) * 100.0 if tot_gt else 0.0
 print(f"{'TOTAL':<28} {f'{tot_hits}/{tot_gt}':>6} {tot_mcp_ctx:>9} {tot_mcp_ind:>9} {tot_agt_ctx:>9} {tot_agt_ind:>9}")
 print(f"\nGround-truth recall: {tot_hits}/{tot_gt} ({recall_pct:.1f}%)")
-print(f"MCP payload token change:  {tot_mcp_ind} -> {tot_mcp_ctx} ({mcp_pct:+.1f}% reduction)")
-print(f"Agent total token change:  {tot_agt_ind} -> {tot_agt_ctx} ({agt_pct:+.1f}% reduction)")
+print(f"MCP payload tokens:  {tot_mcp_ind} -> {tot_mcp_ctx} ({fmt_delta(tot_mcp_ind, tot_mcp_ctx)})")
+print(f"Agent total tokens:  {tot_agt_ind} -> {tot_agt_ctx} ({fmt_delta(tot_agt_ind, tot_agt_ctx)})")
 print(f"MCP calls: {len(tasks)} (with get_task_context) vs {len(tasks)*6} (individual tools)")
 if missed_details:
     print("\nRecall gaps (missed ground-truth symbols):")
