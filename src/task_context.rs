@@ -764,58 +764,6 @@ pub fn build_task_context(
         }
     }
 
-    // 4c. Hybrid retrieval expansion (BM25 + optional local semantic embeddings).
-    if hybrid_on {
-        for (rel, qname) in bm25_hits.keys().take(12) {
-            if let Some(indexed) = graph.file(rel) {
-                if let Some(sym) = indexed
-                    .facts
-                    .symbols
-                    .iter()
-                    .find(|s| s.qualified_name() == *qname)
-                {
-                    let sdeg = *symbol_in_degree.get(&sym.name).unwrap_or(&0)
-                        + *symbol_out_degree.get(qname).unwrap_or(&0);
-                    upsert(
-                        rel,
-                        qname,
-                        sym.line,
-                        sym.end_line,
-                        sym.kind.as_str(),
-                        "matched via BM25 FTS5 index".to_string(),
-                        SourceBucket::PartialMatch,
-                        sdeg,
-                        None,
-                    );
-                }
-            }
-        }
-        for (rel, qname, line, sim) in &semantic_hits {
-            if let Some(indexed) = graph.file(rel) {
-                if let Some(sym) = indexed
-                    .facts
-                    .symbols
-                    .iter()
-                    .find(|s| s.qualified_name() == *qname && s.line == *line)
-                {
-                    let sdeg = *symbol_in_degree.get(&sym.name).unwrap_or(&0)
-                        + *symbol_out_degree.get(qname).unwrap_or(&0);
-                    upsert(
-                        rel,
-                        qname,
-                        sym.line,
-                        sym.end_line,
-                        sym.kind.as_str(),
-                        format!("semantic similarity ({sim:.2})"),
-                        SourceBucket::PartialMatch,
-                        sdeg,
-                        None,
-                    );
-                }
-            }
-        }
-    }
-
     // 4d. When [infra] enabled = true and task mentions service/infra terms,
     //     include matching infrastructure nodes.
     if trace_cfg.infra.enabled && crate::infra::mentions_infra(task_description) {
@@ -835,9 +783,78 @@ pub fn build_task_context(
         }
     }
 
+    drop(upsert);
+
+    // 4c. Hybrid retrieval expansion (BM25 + optional local semantic embeddings).
+    if hybrid_on {
+        // Only inject BM25-only fallback entries when graph evidence is sparse,
+        // so wording-mismatch queries are rescued without crowding strong graph
+        // matches with noisy same-file helpers. Existing entries still receive
+        // their BM25 signal during scoring below.
+        if records.len() < 8 {
+            let mut sorted_bm25: Vec<(&(String, String), &f64)> = bm25_hits.iter().collect();
+            sorted_bm25.sort_by(|a, b| {
+                b.1.partial_cmp(a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.0.cmp(&b.0.0))
+                    .then_with(|| a.0.1.cmp(&b.0.1))
+            });
+            let budget_new = 8usize.saturating_sub(records.len());
+            for ((rel, qname), _) in sorted_bm25.into_iter().take(budget_new) {
+                if let Some(sym) = graph.file(rel).and_then(|indexed| {
+                    indexed
+                        .facts
+                        .symbols
+                        .iter()
+                        .find(|s| s.qualified_name() == *qname)
+                }) {
+                    let sdeg = *symbol_in_degree.get(&sym.name).unwrap_or(&0)
+                        + *symbol_out_degree.get(qname).unwrap_or(&0);
+                    let key = record_key(rel, qname, sym.line);
+                    records.entry(key).or_insert_with(|| CandidateRecord {
+                        file: rel.to_string(),
+                        symbol: qname.to_string(),
+                        line_start: sym.line,
+                        line_end: sym.end_line.max(sym.line),
+                        kind: sym.kind.as_str().to_string(),
+                        reasons: vec!["matched via BM25 FTS5 index".to_string()],
+                        bucket: SourceBucket::PartialMatch,
+                        match_score: SourceBucket::PartialMatch.base_score(),
+                        degree: sdeg,
+                        resolution_tier: None,
+                    });
+                }
+            }
+        }
+        for (rel, qname, line, sim) in semantic_hits.iter().take(8) {
+            if let Some(sym) = graph.file(rel).and_then(|indexed| {
+                indexed
+                    .facts
+                    .symbols
+                    .iter()
+                    .find(|s| s.qualified_name() == *qname && s.line == *line)
+            }) {
+                let sdeg = *symbol_in_degree.get(&sym.name).unwrap_or(&0)
+                    + *symbol_out_degree.get(qname).unwrap_or(&0);
+                let key = record_key(rel, qname, sym.line);
+                records.entry(key).or_insert_with(|| CandidateRecord {
+                    file: rel.to_string(),
+                    symbol: qname.to_string(),
+                    line_start: sym.line,
+                    line_end: sym.end_line.max(sym.line),
+                    kind: sym.kind.as_str().to_string(),
+                    reasons: vec![format!("semantic similarity ({sim:.2})")],
+                    bucket: SourceBucket::PartialMatch,
+                    match_score: SourceBucket::PartialMatch.base_score(),
+                    degree: sdeg,
+                    resolution_tier: None,
+                });
+            }
+        }
+    }
+
     // 5. Fallback: when lexical extraction yields nothing (e.g. generic task),
     //    surface top-degree symbols in scope so the agent still gets a starting map.
-    drop(upsert);
     if records.is_empty() {
         let mut fallback: Vec<&Symbol> = graph
             .symbols()
@@ -997,6 +1014,7 @@ pub fn build_task_context(
             let capped = matches!(
                 bucket,
                 SourceBucket::SameFileDef
+                    | SourceBucket::PartialMatch
                     | SourceBucket::ScipCaller
                     | SourceBucket::Caller
                     | SourceBucket::Callee
