@@ -35,12 +35,15 @@ pub const RRF_K: f64 = 60.0;
 static EMBEDDING_FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Per-entry retrieval signal breakdown attached additively when `[retrieval] hybrid = true`.
+///
+/// Compact single-letter keys keep payload overhead small:
+/// `b` = BM25, `g` = graph, `s` = semantic, `l` = learned usefulness (2-decimal rounded).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct RetrievalSignals {
-    pub bm25: f64,
-    pub graph: f64,
-    pub semantic: f64,
-    pub learned: f64,
+    pub b: f64,
+    pub g: f64,
+    pub s: f64,
+    pub l: f64,
 }
 
 /// Extract leading doc/comment text right above a 1-based line in `source`.

@@ -586,10 +586,10 @@ for label, desc, sym, tfile, gt in tasks:
         returned_syms.setdefault(short, (entry["file"], entry["line_range"][0], entry["line_range"][1]))
         if new_signals and isinstance(entry.get("retrieval_signals"), dict):
             rs = entry["retrieval_signals"]
-            sig_bm25.append(float(rs.get("bm25", 0.0)))
-            sig_graph.append(float(rs.get("graph", 0.0)))
-            sig_sem.append(float(rs.get("semantic", 0.0)))
-            sig_learned.append(float(rs.get("learned", 0.0)))
+            sig_bm25.append(float(rs.get("b", 0.0)))
+            sig_graph.append(float(rs.get("g", 0.0)))
+            sig_sem.append(float(rs.get("s", 0.0)))
+            sig_learned.append(float(rs.get("l", 0.0)))
     if new_signals and sig_graph:
         n = len(sig_graph)
         signal_rows.append((

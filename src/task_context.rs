@@ -968,10 +968,10 @@ pub fn build_task_context(
                 .clamp(0.0, 1.0);
             let rounded = (composite * 100.0).round() / 100.0;
             let retrieval_signals = hybrid_on.then_some(crate::retrieval::RetrievalSignals {
-                bm25: (bm25_sig * 1000.0).round() / 1000.0,
-                graph: (graph_signal * 1000.0).round() / 1000.0,
-                semantic: (sem_sig * 1000.0).round() / 1000.0,
-                learned: (learned_sig * 1000.0).round() / 1000.0,
+                b: (bm25_sig * 100.0).round() / 100.0,
+                g: (graph_signal * 100.0).round() / 100.0,
+                s: (sem_sig * 100.0).round() / 100.0,
+                l: (learned_sig * 100.0).round() / 100.0,
             });
 
             (
@@ -1046,7 +1046,14 @@ pub fn build_task_context(
             .unwrap_or(0)
     };
 
-    let headroom_entries = apply_cap(MAX_PER_FILE_BUCKET_HEADROOM);
+    let attach_top_signals = |entries: &mut [ContextEntry]| {
+        for entry in entries.iter_mut().skip(8) {
+            entry.retrieval_signals = None;
+        }
+    };
+
+    let mut headroom_entries = apply_cap(MAX_PER_FILE_BUCKET_HEADROOM);
+    attach_top_signals(&mut headroom_entries);
     let probe = TaskContext {
         summary: String::new(),
         entries: headroom_entries.clone(),
@@ -1057,7 +1064,9 @@ pub fn build_task_context(
     let ranked_entries = if current_tokens(&probe) <= budget {
         headroom_entries
     } else {
-        apply_cap(MAX_PER_FILE_BUCKET)
+        let mut capped = apply_cap(MAX_PER_FILE_BUCKET);
+        attach_top_signals(&mut capped);
+        capped
     };
 
     // Suggested follow-up tools based on what was found.

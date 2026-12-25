@@ -88,8 +88,8 @@ fn hybrid_retrieval_with_local_embeddings_finds_non_matching_wording() {
         .find(|e| e["symbol"] == "verify_token")
         .expect("verify_token should be returned via semantic/BM25 retrieval");
     assert!(
-        hit["retrieval_signals"]["semantic"].as_f64().unwrap_or(0.0) > 0.0,
-        "expected semantic > 0: {hit}"
+        hit["retrieval_signals"]["s"].as_f64().unwrap_or(0.0) > 0.0,
+        "expected semantic signal `s` > 0: {hit}"
     );
 
     // Follow-up query records usefulness co-access.
