@@ -7,14 +7,17 @@
 # Usage:
 #   ./scripts/bench_discovery.sh
 #   ./scripts/bench_discovery.sh --new-signals
+#   ./scripts/bench_discovery.sh --semantic
 set -euo pipefail
 
 NEW_SIGNALS=0
+SEMANTIC_BENCH=0
 for arg in "$@"; do
   case "$arg" in
     --new-signals) NEW_SIGNALS=1 ;;
+    --semantic) SEMANTIC_BENCH=1 ;;
     *)
-      echo "Unknown argument: $arg (expected optional --new-signals)" >&2
+      echo "Unknown argument: $arg (expected optional --new-signals or --semantic)" >&2
       exit 2
       ;;
   esac
@@ -60,7 +63,7 @@ echo
 FIXTURE="$(mktemp -d)"
 trap 'rm -rf "$FIXTURE"' EXIT
 
-python3 - "$TRACE_BIN" "$FIXTURE" "$NEW_SIGNALS" <<'PY'
+python3 - "$TRACE_BIN" "$FIXTURE" "$NEW_SIGNALS" "$SEMANTIC_BENCH" <<'PY'
 import json
 import os
 import subprocess
@@ -70,6 +73,7 @@ from pathlib import Path
 trace_bin = sys.argv[1]
 fixture = Path(sys.argv[2])
 new_signals = sys.argv[3] == "1"
+semantic_bench = sys.argv[4] == "1"
 
 def write(rel: str, content: str):
     p = fixture / rel
@@ -527,6 +531,46 @@ def run_mcp(calls):
         if msg.get("id", 0) >= 2:
             responses[msg["id"]] = json.loads(msg["result"]["content"][0]["text"])
     return responses
+
+if semantic_bench:
+    sem_tasks = [
+        ("signin credential workflow", "Fix signin credential workflow", ["verify_token"]),
+        ("access control rbac", "Review access control rbac", ["has_permission", "lookup_role"]),
+        ("payment reversal handling", "Investigate payment reversal handling", ["refund_charge"]),
+        ("customer alert delivery", "Debug customer alert delivery", ["enqueue_email", "send_order_confirmation"]),
+        ("response paging cap", "Adjust response paging cap", ["normalize_limit"]),
+        ("failure exception backoff", "Tune failure exception backoff", ["is_retryable"]),
+    ]
+    print(f"Semantic wording-mismatch benchmark: 6 tasks across {len(file_lines)} files ({total_loc} LOC)\n")
+    print(f"{'Task':<28} {'BM25+Graph':>10} {'+Semantic':>10} {'Top sem':>8}")
+    print("-" * 60)
+    results = {}
+    for emb in (False, True):
+        write(".trace/config.toml", f"[retrieval]\nhybrid = true\nembeddings = {str(emb).lower()}\n")
+        subprocess.run([trace_bin, "scan", str(fixture)], check=True, capture_output=True)
+        subprocess.run([trace_bin, "bm25", "reindex", "--root", str(fixture)], check=True, capture_output=True)
+        if emb:
+            subprocess.run([trace_bin, "embeddings", "build", "--root", str(fixture)], check=True, capture_output=True)
+        mode_res = {}
+        for label, desc, expected in sem_tasks:
+            res = run_mcp([("get_task_context", {"task_description": desc, "max_tokens": 2000})])[2]
+            entries = res.get("entries", [])
+            syms = [e["symbol"].split("::")[-1].split(".")[-1] for e in entries]
+            hits = sum(1 for x in expected if x in syms)
+            top_sem = max((float(e.get("retrieval_signals", {}).get("s", 0.0)) for e in entries), default=0.0)
+            mode_res[label] = (hits, len(expected), top_sem)
+        results[emb] = mode_res
+    b_tot = s_tot = g_tot = 0
+    for label, _, expected in sem_tasks:
+        bh, total, _ = results[False][label]
+        sh, _, tsem = results[True][label]
+        b_tot += bh
+        s_tot += sh
+        g_tot += total
+        print(f"{label:<28} {f'{bh}/{total}':>10} {f'{sh}/{total}':>10} {tsem:>8.2f}")
+    print("-" * 60)
+    print(f"{'TOTAL':<28} {f'{b_tot}/{g_tot}':>10} {f'{s_tot}/{g_tot}':>10}")
+    sys.exit(0)
 
 # 20 realistic tasks: (label, description, target_sym, target_file, ground_truth_symbols_to_file)
 tasks = [
