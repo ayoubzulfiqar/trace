@@ -4,6 +4,8 @@ All notable changes to trace are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+## [3.0.1] — 2026-12-25
+
 ### Added
 
 - **Proactive context engine — Phase 1 (hybrid retrieval):**
@@ -311,6 +313,7 @@ A ground-up audit and rewrite of the engine, protocol layer, transport and tooli
 
 - The initial MCP server: tree-sitter/syn structural extraction, `.architectural-rules.json` constraint engine, Markdown ADRs, and SQLite execution memory.
 
+[3.0.1]: https://github.com/ayoubzulfiqar/trace/releases/tag/v3.0.1
 [2.9.0]: https://github.com/ayoubzulfiqar/trace/releases/tag/v2.9.0
 [2.8.0]: https://github.com/ayoubzulfiqar/trace/releases/tag/v2.8.0
 [2.7.0]: https://github.com/ayoubzulfiqar/trace/releases/tag/v2.7.0

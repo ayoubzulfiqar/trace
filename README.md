@@ -240,17 +240,17 @@ curl -fsSL https://raw.githubusercontent.com/ayoubzulfiqar/trace/main/install.sh
 
 See [docs/configuration.md](docs/configuration.md#5-installer-options) for `TRACE_VERSION`, `TRACE_INSTALL_DIR`, `TRACE_PACKAGE`, and `TRACE_NO_SETUP`.
 
-### Linux Packages (v2.9.0)
+### Linux Packages (v3.0.1)
 
 ```sh
 # Debian / Ubuntu
-sudo apt install ./trace_2.9.0-1_amd64.deb
+sudo apt install ./trace_3.0.1-1_amd64.deb
 
 # Fedora / RHEL / openSUSE
-sudo dnf install ./trace-2.9.0-1.x86_64.rpm
+sudo dnf install ./trace-3.0.1-1.x86_64.rpm
 
 # Arch Linux
-sudo pacman -U trace-2.9.0-1-x86_64.pkg.tar.zst
+sudo pacman -U trace-3.0.1-1-x86_64.pkg.tar.zst
 ```
 
 ### Cargo / From Source

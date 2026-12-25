@@ -68,7 +68,7 @@ fn bench_discovery_fails_when_binary_is_older_than_src() {
     let tmp = TempDir::new().unwrap();
     let sha = setup_fake_repo(tmp.path());
     let bin = tmp.path().join("target/release/trace");
-    write_stub_binary(&bin, &format!("trace 2.9.0 ({sha})"));
+    write_stub_binary(&bin, &format!("trace 3.0.1 ({sha})"));
 
     // Make a Rust file strictly newer than target/release/trace.
     let rs = tmp.path().join("src/lib.rs");
@@ -100,7 +100,7 @@ fn bench_discovery_fails_when_binary_sha_mismatches_head() {
     let bin = tmp.path().join("target/release/trace");
     // Ensure binary is newer than src/lib.rs so only the SHA check fails.
     std::thread::sleep(std::time::Duration::from_millis(1100));
-    write_stub_binary(&bin, "trace 2.9.0 (deadbee)");
+    write_stub_binary(&bin, "trace 3.0.1 (deadbee)");
 
     let output = Command::new("bash")
         .arg(tmp.path().join("scripts/bench_discovery.sh"))
