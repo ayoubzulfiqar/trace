@@ -1047,7 +1047,7 @@ pub fn build_task_context(
     };
 
     let attach_top_signals = |entries: &mut [ContextEntry]| {
-        for entry in entries.iter_mut().skip(8) {
+        for entry in entries.iter_mut().skip(7) {
             entry.retrieval_signals = None;
         }
     };

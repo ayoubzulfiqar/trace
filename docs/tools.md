@@ -248,7 +248,7 @@ Pair with the built-in MCP prompt `explain_task_context`.
 **Additive opt-in fields on `get_task_context`:**
 
 - `entries[].resolution_tier` (optional): `"scip_resolved"`, `"tree_sitter"`, or `"manifest_only"` for entries derived from graph edges.
-- `entries[].retrieval_signals` (when `[retrieval] hybrid = true`, attached to the top 8 entries only to keep dense payloads compact): `{ "b": number, "g": number, "s": number, "l": number }` (2-decimal rounded; `b` = BM25, `g` = graph, `s` = semantic, `l` = learned usefulness).
+- `entries[].retrieval_signals` (when `[retrieval] hybrid = true`, attached to the top 7 entries only to keep dense payloads under 1,500 tokens): `{ "b": number, "g": number, "s": number, "l": number }` (2-decimal rounded; `b` = BM25, `g` = graph, `s` = semantic, `l` = learned usefulness).
 - `risk_summary` (when `[risk] enabled = true`): `{ "level": "low|medium|high|critical", "factors": { "blast_radius", "complexity", "churn_90d", "test_coverage", "coupling" }, "recommendations": string[] }` derived from the top-ranked symbol.
 - When `[infra] enabled = true` and `task_description` mentions infrastructure/service keywords (e.g. `deployment`, `endpoint`, `route`, `docker`, `kubernetes`, `terraform`, `pipeline`), matching infra nodes are included in `entries`.
 
