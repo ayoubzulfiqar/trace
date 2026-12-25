@@ -29,7 +29,7 @@ Guide: https://github.com/ayoubzulfiqar/trace/blob/main/docs/USAGE.md";
 #[derive(Parser)]
 #[command(
     name = "trace",
-    version,
+    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("TRACE_GIT_SHA"), ")"),
     about = "Architectural memory engine — an MCP server for codebase structure, guardrails, decisions and session history",
     long_about = LONG_ABOUT,
     after_help = "Guide: https://github.com/ayoubzulfiqar/trace/blob/main/docs/USAGE.md",

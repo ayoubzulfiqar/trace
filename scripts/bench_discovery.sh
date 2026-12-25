@@ -24,12 +24,38 @@ export PATH="$HOME/.cargo/bin:$PATH"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
-if [[ -x target/release/trace ]]; then
-  TRACE_BIN="$ROOT_DIR/target/release/trace"
-else
-  cargo build --quiet --bin trace
-  TRACE_BIN="$ROOT_DIR/target/debug/trace"
+if [[ ! -x target/release/trace ]]; then
+  echo "error: target/release/trace not found; build it with: cargo build --release --bin trace" >&2
+  exit 1
 fi
+TRACE_BIN="$ROOT_DIR/target/release/trace"
+
+# Fail if target/release/trace is older than any Rust source file under src/.
+NEWER_SRC="$(find src -name '*.rs' -newer target/release/trace 2>/dev/null | sort)"
+if [[ -n "$NEWER_SRC" ]]; then
+  echo "error: target/release/trace is stale (older than modified src/**/*.rs):" >&2
+  echo "$NEWER_SRC" | sed 's/^/  - /' >&2
+  echo "Rebuild with: cargo build --release --bin trace" >&2
+  exit 1
+fi
+
+# Fail if target/release/trace --version does not match HEAD's short git SHA.
+HEAD_SHA="$(git rev-parse --short HEAD 2>/dev/null || echo "")"
+BIN_VERSION="$("$TRACE_BIN" --version 2>/dev/null || true)"
+if [[ -z "$HEAD_SHA" ]]; then
+  echo "error: unable to determine git short SHA for HEAD" >&2
+  exit 1
+fi
+if [[ "$BIN_VERSION" != *"$HEAD_SHA"* ]]; then
+  echo "error: binary version does not match HEAD SHA ($HEAD_SHA): got '$BIN_VERSION'" >&2
+  echo "Rebuild with: cargo build --release --bin trace" >&2
+  exit 1
+fi
+
+echo "Binary:  $TRACE_BIN"
+echo "Version: $BIN_VERSION"
+echo "SHA:     $HEAD_SHA"
+echo
 
 FIXTURE="$(mktemp -d)"
 trap 'rm -rf "$FIXTURE"' EXIT
