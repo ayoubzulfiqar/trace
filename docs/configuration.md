@@ -165,6 +165,8 @@ enabled = false
 When `[retrieval] embeddings = true`, `trace` currently ships `local-subword-v1`, a **hashing-based encoder** (signed random projection over tokens, stems, and character 3-grams with a small static synonym list), **not** a neural embedding model. It avoids bundling `candle`/`fastembed-rs` and ONNX weights so builds stay offline and startup stays fast, with index metadata cached under `.trace/models/` after running `trace embeddings build`.
 
 > **Known limitation (`[retrieval] embeddings`):** Because `local-subword-v1` is hashing-based rather than neural, it captures lexical/morphological overlap better than BM25 and bridges a small fixed set of keywords, but **does not capture open-ended conceptual similarity**. Queries phrased with concepts outside that fixed synonym list may still miss the target symbol.
+>
+> **Payload trade-off:** Running `[retrieval] hybrid = true` with `embeddings = true` also appends up to 8 semantic `PartialMatch` candidates on every query. On the 20-task benchmark (`./scripts/bench_discovery.sh --combined`, top-7 signals), total MCP payload is `20,345` (`13.5% smaller` than baseline), with two dense tasks exceeding `1,500` tokens (`refactor require_auth`: `1,534`; `fix cancel_order`: `1,793`). With `embeddings = false` (`--new-signals`), all 20 tasks fit under `1,500` (`max = 1,486`, `29.8% smaller`).
 
 If `[retrieval] embeddings = false`, `get_task_context` skips the semantic signal entirely and uses BM25 + graph (plus optional learned usefulness).
 

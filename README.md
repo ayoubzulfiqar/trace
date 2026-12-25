@@ -85,7 +85,11 @@ Reproduce locally with `./scripts/bench_discovery.sh` (synthetic **6-package, 16
 | `get_task_context` (after ranking fix, cap=3) | `55/63` (`87.3%`) | `20` | `9,902` (`57.9% smaller`) | `23,340` (`72.1% smaller`) |
 | `get_task_context` (budget-aware cap=5, headroom) | `56/63` (`88.9%`) | `20` | `12,306` (`47.7% smaller`) | `24,558` (`70.6% smaller`) |
 | `get_task_context` (+ `field_reference` tracking) | `62/63` (`98.4%`) | `20` | `13,058` (`44.5% smaller`) | `19,353` (`76.8% smaller`) |
-| **`get_task_context` (current, headroom cap=6)** | **`63/63` (`100.0%`)** | **`20`** | **`14,262` (`39.4% smaller`, avg `713` / max `1,374`)** | **`19,443` (`76.7% smaller`)** |
+| **`get_task_context` (default, headroom cap=6)** | **`63/63` (`100.0%`)** | **`20`** | **`14,262` (`39.4% smaller`, avg `713` / max `1,374`)** | **`19,443` (`76.7% smaller`)** |
+| `get_task_context` (`[retrieval] hybrid = true`, top-7 signals) | `63/63` (`100.0%`) | `20` | `16,520` (`29.8% smaller`, max `1,486`) | `21,701` (`74.0% smaller`) |
+| `get_task_context` (`hybrid = true, embeddings = true`, top-7 signals) | `63/63` (`100.0%`) | `20` | `20,345` (`13.5% smaller`, max `1,793`*) | `25,526` (`69.4% smaller`) |
+
+\* Reproduce with `./scripts/bench_discovery.sh --combined`: on the 20-task fixture, 2/20 dense tasks exceed `1,500` tokens (`refactor require_auth`: `1,534`; `fix cancel_order`: `1,793`) because enabling `embeddings = true` also expands up to 8 semantic `PartialMatch` candidates. On the separate **6-task / 8-target wording-mismatch fixture** (`./scripts/bench_discovery.sh --semantic`), recall rises from **`1/8` (`12.5%`)** (`hybrid = true, embeddings = false`) to **`6/8` (`75.0%`)** (`hybrid = true, embeddings = true`; `4,007` total / `881` max MCP tokens). See [docs/configuration.md](docs/configuration.md#offline-behavior-of-embeddings) for the hashing-based encoder limitation and trade-off.
 
 **Isolated real-agent check (OpenCode v2.6.7 + JSON-RPC tee wrapper):** On all 3/4 tasks where OpenCode reached `trace`, it called `get_task_context` once (`686`, `1,139`, and `672` MCP tokens) and made **`0` follow-up `Read` calls**. Note that OpenCode's own built-in preamble adds ~102k tokens per step, so `76.7% smaller` reflects **simulated discovery-layer tokens** (request + MCP response + `±6`-line snippet reads vs. full-file reads), and `39.4% smaller` is the directly measured MCP payload reduction — not an end-to-end billed-API-token guarantee. Full breakdown: [docs/tools.md#simulation-vs-measured](docs/tools.md#simulation-vs-measured).
 

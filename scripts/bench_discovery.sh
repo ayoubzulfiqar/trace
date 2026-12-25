@@ -8,16 +8,19 @@
 #   ./scripts/bench_discovery.sh
 #   ./scripts/bench_discovery.sh --new-signals
 #   ./scripts/bench_discovery.sh --semantic
+#   ./scripts/bench_discovery.sh --combined
 set -euo pipefail
 
 NEW_SIGNALS=0
 SEMANTIC_BENCH=0
+COMBINED_BENCH=0
 for arg in "$@"; do
   case "$arg" in
     --new-signals) NEW_SIGNALS=1 ;;
     --semantic) SEMANTIC_BENCH=1 ;;
+    --combined) COMBINED_BENCH=1 ;;
     *)
-      echo "Unknown argument: $arg (expected optional --new-signals or --semantic)" >&2
+      echo "Unknown argument: $arg (expected optional --new-signals, --semantic, or --combined)" >&2
       exit 2
       ;;
   esac
@@ -63,7 +66,7 @@ echo
 FIXTURE="$(mktemp -d)"
 trap 'rm -rf "$FIXTURE"' EXIT
 
-python3 - "$TRACE_BIN" "$FIXTURE" "$NEW_SIGNALS" "$SEMANTIC_BENCH" <<'PY'
+python3 - "$TRACE_BIN" "$FIXTURE" "$NEW_SIGNALS" "$SEMANTIC_BENCH" "$COMBINED_BENCH" <<'PY'
 import json
 import os
 import subprocess
@@ -74,6 +77,7 @@ trace_bin = sys.argv[1]
 fixture = Path(sys.argv[2])
 new_signals = sys.argv[3] == "1"
 semantic_bench = sys.argv[4] == "1"
+combined_bench = sys.argv[5] == "1"
 
 def write(rel: str, content: str):
     p = fixture / rel
@@ -532,6 +536,16 @@ def run_mcp(calls):
             responses[msg["id"]] = json.loads(msg["result"]["content"][0]["text"])
     return responses
 
+if combined_bench:
+    write(".trace/config.toml", "[retrieval]\nhybrid = true\nembeddings = true\n")
+    subprocess.run([trace_bin, "scan", str(fixture)], check=True, capture_output=True)
+    subprocess.run([trace_bin, "bm25", "reindex", "--root", str(fixture)], check=True, capture_output=True)
+    subprocess.run([trace_bin, "embeddings", "build", "--root", str(fixture)], check=True, capture_output=True)
+    new_signals = True
+    run_semantic_after = True
+else:
+    run_semantic_after = False
+
 if semantic_bench:
     sem_tasks = [
         ("signin credential workflow", "Fix signin credential workflow", ["verify_token"]),
@@ -600,7 +614,7 @@ print(f"Fixture: 6 packages, {len(file_lines)} files, {total_loc} LOC, {len(task
 print(f"{'Task':<28} {'Recall':>6} {'MCP(ctx)':>9} {'MCP(ind)':>9} {'Agt(ctx)':>9} {'Agt(ind)':>9}")
 print("-" * 77)
 
-if new_signals:
+if new_signals and not combined_bench:
     write(".trace/config.toml", "[retrieval]\nhybrid = true\n")
 
 tot_hits = 0
@@ -727,4 +741,32 @@ if new_signals:
             print(f"{label:<28} {n:>3} {bm25:>7.3f} {graph:>7.3f} {sem:>7.3f} {learned:>7.3f}")
     else:
         print("  (no retrieval_signals returned; confirm [retrieval] hybrid = true)")
+
+if run_semantic_after:
+    sem_tasks = [
+        ("signin credential workflow", "Fix signin credential workflow", ["verify_token"]),
+        ("access control rbac", "Review access control rbac", ["has_permission", "lookup_role"]),
+        ("payment reversal handling", "Investigate payment reversal handling", ["refund_charge"]),
+        ("customer alert delivery", "Debug customer alert delivery", ["enqueue_email", "send_order_confirmation"]),
+        ("response paging cap", "Adjust response paging cap", ["normalize_limit"]),
+        ("failure exception backoff", "Tune failure exception backoff", ["is_retryable"]),
+    ]
+    print(f"\nCombined wording-mismatch fixture (hybrid=true, embeddings=true): {len(sem_tasks)} tasks")
+    print(f"{'Task':<28} {'Recall':>6} {'MCP(ctx)':>9} {'Top sem':>8}")
+    print("-" * 55)
+    s_hits = s_gt = s_tok = s_max = 0
+    for label, desc, expected in sem_tasks:
+        res = run_mcp([("get_task_context", {"task_description": desc, "max_tokens": 2000})])[2]
+        tok = est_tokens(json.dumps(res))
+        entries = res.get("entries", [])
+        syms = [e["symbol"].split("::")[-1].split(".")[-1] for e in entries]
+        hits = sum(1 for x in expected if x in syms)
+        top_sem = max((float(e.get("retrieval_signals", {}).get("s", 0.0)) for e in entries), default=0.0)
+        s_hits += hits
+        s_gt += len(expected)
+        s_tok += tok
+        s_max = max(s_max, tok)
+        print(f"{label:<28} {f'{hits}/{len(expected)}':>6} {tok:>9} {top_sem:>8.2f}")
+    print("-" * 55)
+    print(f"{'TOTAL':<28} {f'{s_hits}/{s_gt}':>6} {s_tok:>9} {'max=' + str(s_max):>8}")
 PY
