@@ -41,13 +41,11 @@ trace scip ingest index.scip --lang java
 
 Running `scip-typescript index --no-progress-bar packages/zod` against `colinhacks/zod` (`43ef188`) produced a 16 MB `index.scip` (`337` documents, `20,182` definitions, **`90,163` `scip_resolved` edges**).
 
-After fixing innermost `enclosing_range` attribution (`1e16334`) and filtering object-literal property definitions (`e11ecba`):
+After fixing innermost `enclosing_range` attribution (`1e16334`), filtering object-literal property definitions (`e11ecba`), and auditing `benchmarks/zod/tasks.json` (`814d8e6`; see [corrections](../benchmarks/zod/README.md#corrections-ground-truth-audit-at-43ef188)):
 - **Property-suffix caller leaks (`checks0:`, `value1:`, `path3:`):** **`0`** across all `90,163` edges.
-- **Unmodified 20-task Zod benchmark:** Recall **`24/35 (68.6%)`**, individual MCP tokens `2,214,064 → 35,460` (**`98.4%` smaller**, max `1,993/call`).
+- **Audited 20-task Zod benchmark:** Tree-sitter-only **`25/33 (75.8%)`** → SCIP enabled **`27/33 (81.8%)`** (`+6.0 pp`; `rename cleanRegex` jumped `1/3 → 3/3` and `rename escapeRegex` jumped `2/3 → 3/3`).
 
-### Residual gap (honest analysis)
+### Residual gaps
 
-Recall stayed below 85% (`68.6%`) for two distinct reasons:
-
-1. **Ground-truth mismatch from original Phase 1.1 grep authoring:** In `packages/zod/src/v4/core/schemas.ts`, `cleanRegex` is actually called inside `util.defineLazyInternal(inst, "pattern", ...)` within `$ZodUnion` (line 2516), `$ZodOptional` (line 3987), and `$ZodNullable` (line 4078) — **not** inside sibling functions `handleUnionResults` (line 2462) or `handleOptionalResult` (line 3965). SCIP resolved the real callers accurately; the unchanged `tasks.json` still lists the sibling function names.
-2. **Namespace/barrel re-exports & high-fan-out truncation:** `objectUtil.mergeShapes` still yields `0` `scip_edges` rows, and high-fan-out `getParsedType` SCIP edges push its own definition past the 2,000-token budget.
+1. **Namespace/barrel re-exports:** `objectUtil.mergeShapes` still yields `0` `scip_edges` rows.
+2. **High-fan-out budget:** `getParsedType` SCIP edges still push its own definition past the 2,000-token budget (`fix getParsedType null`: `2/2` Tree-sitter → `1/2` SCIP).
