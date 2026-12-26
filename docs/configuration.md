@@ -181,6 +181,8 @@ Neural embeddings are gated behind the Cargo feature `neural-embeddings` in `Car
 - **Neural build (`cargo build --release --features neural-embeddings`):** Feature gate reserved for linking `dep:fastembed` + `bge-small-en-v1.5` (~10 MB+ larger binary; first enable downloads weights into `.trace/models/bge-small-en-v1.5/`, subsequent runs offline). Note: `fastembed` is not yet in `Cargo.lock` so offline builds keep compiling cleanly without crates.io access.
 - **CI matrix recommendation:** Build both default (`cargo test`) and neural (`cargo test --features neural-embeddings`) in separate jobs once `dep:fastembed` is wired in. Target ≥ 7/8 on the wording-mismatch fixture is **not yet measured**.
 
+> `neural-embeddings` requires `cargo fetch` with network access on first build. On offline machines, the feature cannot be compiled until the `fastembed` dependency is cached. The default build (no feature) has no network requirement.
+
 ### Migration guide
 
 All feature flags above default to **`false`**. Existing installations continue to work without creating `.trace/config.toml` or changing any MCP client configuration.
