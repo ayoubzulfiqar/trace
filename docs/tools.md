@@ -22,6 +22,20 @@ Every tool returns JSON. Paths are relative to the project root (absolute paths 
 
 [6. Choosing the right tool](#6-choosing-the-right-tool) · [7. Errors](#7-errors)
 
+### Feature-flag registration gating
+
+To keep agent tool selection accurate, `tools/list` only registers optional tool groups when their feature flag is enabled in `.trace/config.toml`. With all flags off (the default), **22 core tools** are exposed. Enabling a flag adds its tools without changing any existing tool signature.
+
+| Config flag | Tools registered when `true` |
+| --- | --- |
+| *(always on — 22 core tools)* | `get_symbol_outline`, `find_symbol`, `find_callers`, `find_callees`, `get_imports`, `find_importers`, `list_routes`, `find_impact`, `find_cycles`, `get_repo_overview`, `get_task_context`, `audit_config`, `eval_plan`, `list_rules`, `search_decisions`, `record_decision`, `record_session`, `get_recent_history`, `get_file_history`, `trace_checkpoint`, `scan_repo`, `scan_incremental` |
+| `[topology] enabled = true` | `list_projects`, `find_cross_repo_callers`, `get_cross_repo_impact` |
+| `[guardrails] pre_edit_gate = true` | `check_edit_safe`, `check_rename`, `check_architecture_drift` |
+| `[guardrails] duplicate_detection = true` | `check_duplication` |
+| `[infra] enabled = true` | `list_infra`, `get_infra_impact`, `find_service_endpoint` |
+| `[risk] enabled = true` | `assess_change_risk`, `compare_branches` |
+| `[telemetry] enabled = true` | `analyze_perf` |
+
 ---
 
 ## 1. Code structure

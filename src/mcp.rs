@@ -495,9 +495,15 @@ impl Server {
                 }))
             }
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(
-                json!({ "tools": TOOLS.iter().map(|t| t.describe(session)).collect::<Vec<_>>() }),
-            ),
+            "tools/list" => {
+                let cfg = crate::config::TraceConfig::load(&self.root).unwrap_or_default();
+                let tools: Vec<_> = TOOLS
+                    .iter()
+                    .filter(|t| is_tool_enabled(t.name, &cfg))
+                    .map(|t| t.describe(session))
+                    .collect();
+                Ok(json!({ "tools": tools }))
+            }
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).ok_or_else(|| {
                     RpcError::new(INVALID_PARAMS, "tools/call requires a string 'name'")
@@ -952,6 +958,26 @@ static TOOLS: &[ToolSpec] = &[
         handler: tool_scan_incremental,
     },
 ];
+
+/// Return whether `name` should be registered in `tools/list` under `cfg`.
+///
+/// Registration gating only: tool signatures and direct `tools/call` dispatch
+/// stay unchanged so existing workflows and error messages remain compatible.
+pub fn is_tool_enabled(name: &str, cfg: &crate::config::TraceConfig) -> bool {
+    match name {
+        "analyze_perf" => cfg.telemetry.enabled,
+        "check_edit_safe" | "check_rename" | "check_architecture_drift" => {
+            cfg.guardrails.pre_edit_gate
+        }
+        "check_duplication" => cfg.guardrails.duplicate_detection,
+        "list_infra" | "get_infra_impact" | "find_service_endpoint" => cfg.infra.enabled,
+        "assess_change_risk" | "compare_branches" => cfg.risk.enabled,
+        "list_projects" | "find_cross_repo_callers" | "get_cross_repo_impact" => {
+            cfg.topology.enabled
+        }
+        _ => true,
+    }
+}
 
 /// Names of all tools, in registration order.
 pub fn tool_names() -> Vec<&'static str> {
@@ -3135,7 +3161,8 @@ mod tests {
         )
         .unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), TOOLS.len());
+        assert_eq!(tools.len(), 22, "all feature flags off must expose <= 25 tools");
+        assert!(tools.len() <= 25);
         assert!(tools.iter().all(|t| t["inputSchema"]["type"] == "object"));
         assert!(tools.iter().all(|t| t.get("annotations").is_none()));
         let outline = tools
@@ -3160,6 +3187,58 @@ mod tests {
             .clone();
         assert_eq!(record["annotations"]["readOnlyHint"], false);
         assert!(record["title"].is_string());
+    }
+
+    #[test]
+    fn tools_list_gates_tools_by_config_flags() {
+        let (dir, server) = project(&[]);
+        let mut session = initialized(&server, "2025-06-18");
+        let list_names = |srv: &Server, sess: &mut Session| -> Vec<String> {
+            let resp = rpc(
+                srv,
+                sess,
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            )
+            .unwrap();
+            resp["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        let default_tools = list_names(&server, &mut session);
+        assert_eq!(default_tools.len(), 22);
+        for gated in [
+            "analyze_perf",
+            "check_edit_safe",
+            "check_duplication",
+            "check_rename",
+            "check_architecture_drift",
+            "list_infra",
+            "get_infra_impact",
+            "find_service_endpoint",
+            "assess_change_risk",
+            "compare_branches",
+            "list_projects",
+            "find_cross_repo_callers",
+            "get_cross_repo_impact",
+        ] {
+            assert!(!default_tools.contains(&gated.to_string()), "{gated} should be gated");
+        }
+
+        let mut cfg = crate::config::TraceConfig::default();
+        cfg.telemetry.enabled = true;
+        cfg.guardrails.pre_edit_gate = true;
+        cfg.guardrails.duplicate_detection = true;
+        cfg.infra.enabled = true;
+        cfg.risk.enabled = true;
+        cfg.topology.enabled = true;
+        cfg.save(dir.path()).unwrap();
+
+        let all_tools = list_names(&server, &mut session);
+        assert_eq!(all_tools.len(), TOOLS.len());
     }
 
     #[test]
