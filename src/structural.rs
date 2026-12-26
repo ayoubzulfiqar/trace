@@ -130,9 +130,106 @@ pub struct Symbol {
     pub signature: String,
     #[serde(default)]
     pub observation_source: ObservationSource,
+    /// Marker for synthetic grammar nodes (`module`, `anonymous`, `lambda`, `comprehension`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synthetic_kind: Option<String>,
+}
+
+/// Classify synthetic grammar node names that carry no real symbol identity.
+pub fn detect_synthetic_kind(name: &str) -> Option<&'static str> {
+    match name.trim() {
+        "<module>" => Some("module"),
+        "<anonymous>" => Some("anonymous"),
+        "<lambda>" => Some("lambda"),
+        "<comprehension>" => Some("comprehension"),
+        other if other.starts_with('<') && other.ends_with('>') && other.len() > 2 => {
+            Some("synthetic")
+        }
+        _ => None,
+    }
+}
+
+/// Classification of a repository file by conventional directory/filename role.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceClass {
+    #[default]
+    Source,
+    Test,
+    Bench,
+    Example,
+    Docs,
+}
+
+impl SourceClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::Test => "test",
+            Self::Bench => "bench",
+            Self::Example => "example",
+            Self::Docs => "docs",
+        }
+    }
+
+    pub const fn is_source(self) -> bool {
+        matches!(self, Self::Source)
+    }
+}
+
+/// Classify a repository-relative path into `source` / `test` / `bench` / `example` / `docs`.
+pub fn classify_source_class(rel: &str) -> SourceClass {
+    let lower = rel.replace('\\', "/").to_ascii_lowercase();
+    let parts: Vec<&str> = lower.split('/').collect();
+    let fname = parts.last().copied().unwrap_or("");
+
+    // Bench first (so `benchmarks/` or `bench_foo.py` isn't treated as generic source).
+    if parts
+        .iter()
+        .any(|p| matches!(*p, "bench" | "benches" | "benchmark" | "benchmarks"))
+        || fname.contains("_bench.")
+        || fname.contains("_benchmark.")
+        || fname.contains(".bench.")
+        || fname.contains(".benchmark.")
+        || fname.starts_with("bench_")
+    {
+        return SourceClass::Bench;
+    }
+    if parts
+        .iter()
+        .any(|p| matches!(*p, "test" | "tests" | "__tests__" | "spec" | "specs"))
+        || fname.contains("_test.")
+        || fname.contains(".test.")
+        || fname.contains("_spec.")
+        || fname.contains(".spec.")
+        || fname.starts_with("test_")
+    {
+        return SourceClass::Test;
+    }
+    if parts
+        .iter()
+        .any(|p| matches!(*p, "example" | "examples" | "demo" | "demos" | "sample" | "samples"))
+    {
+        return SourceClass::Example;
+    }
+    if parts
+        .iter()
+        .any(|p| matches!(*p, "docs" | "doc" | "documentation"))
+        || fname.ends_with(".md")
+        || fname.ends_with(".rst")
+        || fname.ends_with(".txt")
+    {
+        return SourceClass::Docs;
+    }
+    SourceClass::Source
 }
 
 impl Symbol {
+    /// True if this symbol is a synthetic grammar node (`<module>`, `<anonymous>`, etc.).
+    pub fn is_synthetic(&self) -> bool {
+        self.synthetic_kind.is_some() || detect_synthetic_kind(&self.name).is_some()
+    }
+
     /// `Parent::name` (Rust) or `Parent.name` (everything else).
     pub fn qualified_name(&self) -> String {
         match &self.parent {
@@ -351,6 +448,9 @@ pub struct FileFacts {
     /// The parser recovered from syntax errors; facts may be incomplete.
     #[serde(default)]
     pub has_parse_errors: bool,
+    /// File role classification (`source` / `test` / `bench` / `example` / `docs`).
+    #[serde(default)]
+    pub source_class: SourceClass,
 }
 
 impl FileFacts {
@@ -478,6 +578,7 @@ pub fn extract_with_lang(rel: &str, lang: Lang, text: &str) -> FileFacts {
     let mut facts = ex.facts;
     extract_routes(lang, &path, text, &mut facts.routes);
     facts.language = Some(lang);
+    facts.source_class = classify_source_class(rel);
     facts
 }
 
@@ -785,6 +886,7 @@ impl<'a> Extractor<'a> {
             return;
         }
         let signature = self.signature(decl, signature_end);
+        let synthetic_kind = detect_synthetic_kind(name).map(str::to_string);
         self.facts.symbols.push(Symbol {
             name: name.to_string(),
             kind,
@@ -795,6 +897,7 @@ impl<'a> Extractor<'a> {
             exported,
             signature,
             observation_source: ObservationSource::Ast,
+            synthetic_kind,
         });
     }
 
@@ -5960,6 +6063,8 @@ pub struct SymbolQuery<'q> {
     pub exported_only: bool,
     pub path_prefix: Option<&'q str>,
     pub limit: usize,
+    /// When `false` (default), synthetic nodes (`<module>`, `<anonymous>`, `<lambda>`, `<comprehension>`) are omitted.
+    pub include_synthetic: bool,
 }
 
 /// How confidently a call edge matches a caller query.
@@ -6342,6 +6447,9 @@ impl StructuralGraph {
             let file_masks = masks.get(offset..offset + symbols.len());
             offset += symbols.len();
             for (i, sym) in symbols.iter().enumerate() {
+                if !query.include_synthetic && sym.is_synthetic() {
+                    continue;
+                }
                 if let Some(mask) = file_masks.and_then(|m| m.get(i)) {
                     if needle_mask & !mask != 0 {
                         continue;

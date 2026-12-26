@@ -486,6 +486,7 @@ pub fn run_bench_with_tasks(
                 exported_only: false,
                 path_prefix: None,
                 limit: 20,
+                include_synthetic: false,
             };
             let syms: Vec<_> = graph.find_symbols(&q).into_iter().map(|(s, _)| s).collect();
             ind_tokens += estimate_tokens(&serde_json::to_string(&syms).unwrap_or_default());

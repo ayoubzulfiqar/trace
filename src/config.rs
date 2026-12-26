@@ -46,6 +46,12 @@ pub struct RetrievalConfig {
     /// Enable bounded co-access usefulness boost from `symbol_usefulness`.
     #[serde(default)]
     pub learned_ranking: bool,
+    /// Include non-source files (test, bench, example, docs) in `get_task_context` by default.
+    #[serde(default)]
+    pub include_non_source: bool,
+    /// Additional user-configured generic stopwords damped in BM25 and subword similarity.
+    #[serde(default)]
+    pub extra_stopwords: Vec<String>,
 }
 
 fn default_embeddings_backend() -> String {
@@ -59,6 +65,8 @@ impl Default for RetrievalConfig {
             embeddings: false,
             embeddings_backend: default_embeddings_backend(),
             learned_ranking: false,
+            include_non_source: false,
+            extra_stopwords: Vec::new(),
         }
     }
 }

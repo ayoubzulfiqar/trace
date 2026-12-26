@@ -196,15 +196,42 @@ fn feature_bucket(feat: &str) -> (usize, f32) {
     (idx, sign)
 }
 
+/// Common programming verbs and nouns damped (0.3x) in BM25 and subword similarity.
+pub const CODE_STOPWORDS: &[&str] = &[
+    "build", "check", "config", "create", "data", "delete", "filter", "find", "format", "get",
+    "handle", "helper", "info", "init", "item", "json", "list", "load", "make", "map", "option",
+    "parse", "process", "read", "reduce", "run", "save", "search", "set", "sort", "update",
+    "util", "utils", "validate", "value", "write",
+];
+
+/// Return whether `tok` is a built-in code stopword or in user `extra_stopwords`.
+pub fn is_code_stopword(tok: &str, extra_stopwords: &[String]) -> bool {
+    let lower = tok.to_ascii_lowercase();
+    CODE_STOPWORDS.binary_search(&lower.as_str()).is_ok()
+        || extra_stopwords
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(&lower))
+}
+
 /// Compute a deterministic L2-normalized local dense embedding vector.
 pub fn embed_text(text: &str) -> Vec<f32> {
+    embed_text_with_stopwords(text, &[])
+}
+
+/// Compute a deterministic L2-normalized embedding vector, damping stopword dimensions by 0.3x.
+pub fn embed_text_with_stopwords(text: &str, extra_stopwords: &[String]) -> Vec<f32> {
     let mut vec = vec![0.0f32; EMBEDDING_DIM];
     for tok in tokenize(text) {
+        let damp = if is_code_stopword(&tok, extra_stopwords) {
+            0.3f32
+        } else {
+            1.0f32
+        };
         let s = stem(&tok);
         let (i, sg) = feature_bucket(&format!("t:{tok}"));
-        vec[i] += sg * 2.0;
+        vec[i] += sg * 2.0 * damp;
         let (si, ssg) = feature_bucket(&format!("s:{s}"));
-        vec[si] += ssg * 1.5;
+        vec[si] += ssg * 1.5 * damp;
 
         // Character 3-grams for morphological similarity.
         let bytes = tok.as_bytes();
@@ -212,7 +239,7 @@ pub fn embed_text(text: &str) -> Vec<f32> {
             for win in bytes.windows(3) {
                 if let Ok(g) = std::str::from_utf8(win) {
                     let (gi, gsg) = feature_bucket(&format!("g:{g}"));
-                    vec[gi] += gsg * 0.4;
+                    vec[gi] += gsg * 0.4 * damp;
                 }
             }
         }
@@ -220,7 +247,7 @@ pub fn embed_text(text: &str) -> Vec<f32> {
         // Concept bridge features (local, deterministic, zero network).
         for related in concept_groups(&tok).iter().chain(concept_groups(&s)) {
             let (ci, csg) = feature_bucket(&format!("c:{related}"));
-            vec[ci] += csg * 1.25;
+            vec[ci] += csg * 1.25 * damp;
         }
     }
     let norm = vec.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -340,9 +367,26 @@ fn fts_query(raw: &str) -> Option<String> {
 
 /// Query BM25 FTS5 returning `(rel_path, qualified_name) -> normalized score (0..1]`.
 pub fn query_bm25(root: &Path, query: &str, limit: usize) -> HashMap<(String, String), f64> {
+    query_bm25_with_options(root, query, limit, &[], true)
+}
+
+/// Query BM25 FTS5 with stopword IDF damping (0.3x) and non-source file damping (0.5x).
+pub fn query_bm25_with_options(
+    root: &Path,
+    query: &str,
+    limit: usize,
+    extra_stopwords: &[String],
+    include_non_source: bool,
+) -> HashMap<(String, String), f64> {
     let Some(match_expr) = fts_query(query) else {
         return HashMap::new();
     };
+    let q_tokens = tokenize(query);
+    let distinctive: Vec<String> = q_tokens
+        .iter()
+        .filter(|t| !is_code_stopword(t, extra_stopwords))
+        .cloned()
+        .collect();
     let db_path = root.join(".trace/trace.db");
     if !db_path.is_file() {
         return HashMap::new();
@@ -373,11 +417,40 @@ pub fn query_bm25(root: &Path, query: &str, limit: usize) -> HashMap<(String, St
     if raw_hits.is_empty() {
         return HashMap::new();
     }
-    // SQLite FTS5 `bm25()` returns negative scores (more negative = better match).
+    // Weight non-source files (0.5x) and stopword-only matches (0.3x).
+    for (rel, qname, score) in &mut raw_hits {
+        let mut w = 1.0f64;
+        if !crate::structural::classify_source_class(rel).is_source() {
+            w *= 0.5;
+        }
+        if !distinctive.is_empty() {
+            let hay = format!("{} {}", rel.to_ascii_lowercase(), qname.to_ascii_lowercase());
+            if !distinctive.iter().any(|d| hay.contains(d.as_str())) {
+                w *= 0.3;
+            }
+        } else if !q_tokens.is_empty() {
+            w *= 0.3;
+        }
+        // FTS5 bm25() is negative (more negative = better); scale magnitude by weight.
+        *score *= w;
+    }
     raw_hits.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
     let mut out = HashMap::new();
     for (rank, (rel, qname, _)) in raw_hits.into_iter().enumerate() {
-        let rrf = (RRF_K / (RRF_K + rank as f64 + 1.0)).clamp(0.0, 1.0);
+        let is_src = crate::structural::classify_source_class(&rel).is_source();
+        if !include_non_source && !is_src {
+            continue;
+        }
+        let mut rrf = (RRF_K / (RRF_K + rank as f64 + 1.0)).clamp(0.0, 1.0);
+        if !is_src {
+            rrf *= 0.5;
+        }
+        if !distinctive.is_empty() {
+            let hay = format!("{} {}", rel.to_ascii_lowercase(), qname.to_ascii_lowercase());
+            if !distinctive.iter().any(|d| hay.contains(d.as_str())) {
+                rrf *= 0.3;
+            }
+        }
         out.entry((rel, qname)).or_insert(rrf);
     }
     out
@@ -441,6 +514,17 @@ pub fn build_embeddings(root: &Path, graph: &StructuralGraph) -> Result<(usize, 
 /// Query local embeddings by cosine similarity against `task_description`.
 /// Returns `(rel_path, qualified_name, line) -> similarity`.
 pub fn query_embeddings(root: &Path, task_description: &str, limit: usize) -> Vec<(String, String, usize, f64)> {
+    query_embeddings_with_options(root, task_description, limit, &[], true)
+}
+
+/// Query local embeddings with stopword damping (0.3x) and optional non-source exclusion.
+pub fn query_embeddings_with_options(
+    root: &Path,
+    task_description: &str,
+    limit: usize,
+    extra_stopwords: &[String],
+    include_non_source: bool,
+) -> Vec<(String, String, usize, f64)> {
     let db_path = root.join(".trace/trace.db");
     if !db_path.is_file() {
         return Vec::new();
@@ -453,7 +537,7 @@ pub fn query_embeddings(root: &Path, task_description: &str, limit: usize) -> Ve
     ) else {
         return Vec::new();
     };
-    let qvec = embed_text(task_description);
+    let qvec = embed_text_with_stopwords(task_description, extra_stopwords);
     let rows = match stmt.query_map(params![LOCAL_EMBEDDING_MODEL], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -473,8 +557,15 @@ pub fn query_embeddings(root: &Path, task_description: &str, limit: usize) -> Ve
     let mut hits: Vec<(String, String, usize, f64)> = rows
         .filter_map(Result::ok)
         .filter_map(|(rel, qname, line, blob)| {
+            let is_src = crate::structural::classify_source_class(&rel).is_source();
+            if !include_non_source && !is_src {
+                return None;
+            }
             let v = decode_f32_le(&blob);
-            let sim = cosine_similarity(&qvec, &v);
+            let mut sim = cosine_similarity(&qvec, &v);
+            if !is_src {
+                sim *= 0.5;
+            }
             (sim > 0.05).then_some((rel, qname, line, (sim * 1000.0).round() / 1000.0))
         })
         .collect();

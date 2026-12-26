@@ -1058,6 +1058,7 @@ fn schema_find_symbol() -> Value {
             "exported_only": { "type": "boolean", "default": false, "description": "Only public/exported symbols" },
             "path_prefix": { "type": "string", "description": "Only symbols in files under this path" },
             "limit": limit_prop(20, 200),
+            "include_synthetic": { "type": "boolean", "default": false, "description": "Include synthetic grammar nodes (<module>, <anonymous>, <lambda>, <comprehension>)" },
         },
         "required": ["query"],
     })
@@ -1626,6 +1627,7 @@ fn tool_find_symbol(s: &Server, _: &Session, a: &Args) -> ToolResult {
         exported_only: a.bool("exported_only", false)?,
         path_prefix: path_prefix.as_deref(),
         limit: 0,
+        include_synthetic: a.bool("include_synthetic", false)?,
     });
     let total = hits.len();
     let symbols: Vec<Value> = hits

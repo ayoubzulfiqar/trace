@@ -377,16 +377,51 @@ pub fn build_task_context(
 
     let candidates = extract_candidates(task_description);
     let trace_cfg = crate::config::TraceConfig::load(root).unwrap_or_default();
+    let extra_stopwords = &trace_cfg.retrieval.extra_stopwords;
+    let task_lower = task_description.to_ascii_lowercase();
+    let mentions_non_source = crate::retrieval::tokenize(&task_lower).iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "test" | "tests" | "testing" | "bench" | "benchmark" | "benchmarks" | "example"
+                | "examples" | "docs" | "doc" | "documentation"
+        )
+    });
+    let names_non_source_file = candidates
+        .file_paths
+        .iter()
+        .any(|fp| !crate::structural::classify_source_class(fp).is_source());
+    let allow_non_source =
+        trace_cfg.retrieval.include_non_source || mentions_non_source || names_non_source_file;
+    let distinctive_tokens: Vec<String> = crate::retrieval::tokenize(task_description)
+        .into_iter()
+        .filter(|t| {
+            t.len() >= 2
+                && !is_stopword(t)
+                && !crate::retrieval::is_code_stopword(t, extra_stopwords)
+        })
+        .collect();
     let hybrid_on = trace_cfg.retrieval.hybrid;
     let embeddings_on = hybrid_on && trace_cfg.retrieval.embeddings;
     let learned_on = hybrid_on && trace_cfg.retrieval.learned_ranking;
     let bm25_hits = if hybrid_on {
-        crate::retrieval::query_bm25(root, task_description, 24)
+        crate::retrieval::query_bm25_with_options(
+            root,
+            task_description,
+            24,
+            extra_stopwords,
+            allow_non_source,
+        )
     } else {
         HashMap::new()
     };
     let semantic_hits = if embeddings_on {
-        crate::retrieval::query_embeddings(root, task_description, 16)
+        crate::retrieval::query_embeddings_with_options(
+            root,
+            task_description,
+            16,
+            extra_stopwords,
+            allow_non_source,
+        )
     } else {
         Vec::new()
     };
@@ -429,14 +464,29 @@ pub fn build_task_context(
         if !in_scope(file) {
             return;
         }
-        let score = bucket.base_score();
-        let key = record_key(file, symbol, line_start);
+        // Bug B: exclude non-source files (test/bench/example/docs) unless opted in.
+        if !allow_non_source
+            && !file.contains(':')
+            && !crate::structural::classify_source_class(file).is_source()
+        {
+            return;
+        }
+        // Bug A: never emit synthetic grammar nodes (`<module>`, `<anonymous>`, etc.)
+        // as symbol entries. Collapse them into a single low-priority file entry.
+        let (eff_symbol, eff_kind, eff_start, eff_end, eff_bucket) =
+            if crate::structural::detect_synthetic_kind(symbol).is_some() {
+                (file, "file", 1, 1, SourceBucket::Fallback)
+            } else {
+                (symbol, kind, line_start, line_end, bucket)
+            };
+        let score = eff_bucket.base_score();
+        let key = record_key(file, eff_symbol, eff_start);
         match records.get_mut(&key) {
             Some(existing) => {
-                if bucket.priority() < existing.bucket.priority() {
-                    existing.bucket = bucket;
+                if eff_bucket.priority() < existing.bucket.priority() {
+                    existing.bucket = eff_bucket;
                     existing.match_score = score;
-                    existing.kind = kind.to_string();
+                    existing.kind = eff_kind.to_string();
                 } else if score > existing.match_score {
                     existing.match_score = score;
                 }
@@ -459,12 +509,12 @@ pub fn build_task_context(
                     key,
                     CandidateRecord {
                         file: file.to_string(),
-                        symbol: symbol.to_string(),
-                        line_start,
-                        line_end: line_end.max(line_start),
-                        kind: kind.to_string(),
+                        symbol: eff_symbol.to_string(),
+                        line_start: eff_start,
+                        line_end: eff_end.max(eff_start),
+                        kind: eff_kind.to_string(),
                         reasons: vec![reason],
-                        bucket,
+                        bucket: eff_bucket,
                         match_score: score,
                         degree,
                         resolution_tier: resolution_tier.map(str::to_string),
@@ -482,20 +532,26 @@ pub fn build_task_context(
                 matched_files.insert(path.to_string());
                 if let Some(indexed) = graph.file(path) {
                     let deg = *file_in_degree.get(path).unwrap_or(&0);
-                    if indexed.facts.symbols.is_empty() {
+                    let real_syms: Vec<&Symbol> = indexed
+                        .facts
+                        .symbols
+                        .iter()
+                        .filter(|s| !s.is_synthetic())
+                        .collect();
+                    if real_syms.is_empty() {
                         upsert(
                             path,
-                            "<module>",
+                            path,
                             1,
                             1,
-                            "module",
+                            "file",
                             format!("file matched `{fp}`"),
-                            SourceBucket::SameFileDef,
+                            SourceBucket::Fallback,
                             deg,
                             None,
                         );
                     }
-                    for sym in &indexed.facts.symbols {
+                    for sym in real_syms {
                         let q = sym.qualified_name();
                         let sdeg = *symbol_in_degree.get(&sym.name).unwrap_or(&0)
                             + *symbol_out_degree.get(&q).unwrap_or(&0);
@@ -547,8 +603,16 @@ pub fn build_task_context(
             exported_only: false,
             path_prefix: norm_scope.as_deref(),
             limit: 6,
+            include_synthetic: false,
         });
         for (sym, raw_score) in hits {
+            if !allow_non_source && !crate::structural::classify_source_class(&sym.file).is_source()
+            {
+                continue;
+            }
+            if sym.is_synthetic() {
+                continue;
+            }
             // Only accept reasonably strong matches (avoid noisy 1-letter subsequence hits).
             let exact = sym.name.eq_ignore_ascii_case(ident);
             let is_substr = sym
@@ -933,16 +997,25 @@ pub fn build_task_context(
                 reasons.push("covered by architectural rule".into());
             }
 
-            let graph_signal = (rec.match_score * 0.78
+            let source_weight = if !rec.file.contains(':')
+                && !crate::structural::classify_source_class(&rec.file).is_source()
+            {
+                0.5
+            } else {
+                1.0
+            };
+            let graph_signal = ((rec.match_score * 0.78
                 + centrality * 0.10
                 + recency_score * 0.05
                 + rule_score * 0.07)
+                * source_weight)
                 .clamp(0.0, 1.0);
             let bm25_sig = if hybrid_on {
                 bm25_hits
                     .get(&(rec.file.clone(), rec.symbol.clone()))
                     .copied()
                     .unwrap_or(0.0)
+                    * source_weight
             } else {
                 0.0
             };
@@ -966,9 +1039,28 @@ pub fn build_task_context(
             };
             // RRF-style additive blend keeping graph evidence dominant and
             // capping learned usefulness boost at MAX_LEARNED_BOOST (0.05).
-            let composite = (graph_signal
+            let mut composite = (graph_signal
                 + if hybrid_on { bm25_sig * 0.08 + sem_sig * 0.12 + learned_sig } else { 0.0 })
                 .clamp(0.0, 1.0);
+            // Bug C: cap lexical/fallback matches with no distinctive token match at 0.30.
+            let is_graph_neighbor = matches!(
+                rec.bucket,
+                SourceBucket::ScipCaller
+                    | SourceBucket::Caller
+                    | SourceBucket::Callee
+                    | SourceBucket::FieldReference
+                    | SourceBucket::Importer
+            );
+            if !distinctive_tokens.is_empty() && !is_graph_neighbor {
+                let hay = format!(
+                    "{} {}",
+                    rec.file.to_ascii_lowercase(),
+                    rec.symbol.to_ascii_lowercase()
+                );
+                if !distinctive_tokens.iter().any(|t| hay.contains(t.as_str())) {
+                    composite = composite.min(0.30);
+                }
+            }
             let rounded = (composite * 100.0).round() / 100.0;
             let retrieval_signals = hybrid_on.then_some(crate::retrieval::RetrievalSignals {
                 b: (bm25_sig * 100.0).round() / 100.0,

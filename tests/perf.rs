@@ -41,6 +41,7 @@ fn synthetic_graph() -> StructuralGraph {
                 exported: s % 3 == 0,
                 signature: format!("fn handler_{}_{s}(a: u32) -> u32", f % 997),
                 observation_source: Default::default(),
+                synthetic_kind: None,
             });
         }
         for c in 0..CALLS_PER_FILE {

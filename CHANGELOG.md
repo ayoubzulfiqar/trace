@@ -4,6 +4,13 @@ All notable changes to trace are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+### Fixed
+
+- **Real-repo ranking Bug A (synthetic node deduplication):** Added `synthetic_kind` marker on `Symbol` and `detect_synthetic_kind()` for `<module>`, `<anonymous>`, `<lambda>`, and `<comprehension>`; excluded synthetic nodes from `find_symbol` by default (opt-in `include_synthetic: bool`), excluded them from `get_task_context` candidate seeding, and collapsed importer/file-only matches into a single low-priority file entry.
+- **Real-repo ranking Bug B (`source_class` weighting/filtering):** Added `SourceClass` (`source`, `test`, `bench`, `example`, `docs`) and `classify_source_class()` on `FileFacts`; excluded non-source files from `get_task_context` by default unless the task mentions test/benchmark/example/docs, names a non-source file path, or sets `[retrieval] include_non_source = true`; applied `0.5×` damping to BM25 and graph scores for non-source files.
+- **Real-repo ranking Bug C (generic-word damping):** Added ~35 built-in programming verb/noun stopwords (`CODE_STOPWORDS`) extensible via `[retrieval] extra_stopwords`; damped stopword weight by `0.3×` in BM25 and `local-subword-v1` embeddings; capped lexical/fallback `get_task_context` entries with no distinctive-token match at score `0.30`.
+- **Real-repo benchmark impact:** `spf13/cobra` 42/45 (93.3%) → **44/45 (97.8%)**; `pallets/flask` 25/38 (65.8%) → **34/38 (89.5%)**; `colinhacks/zod` 17/35 (48.6%) → **24/35 (68.6%)** while shrinking MCP payloads by 11–34% across all three repos.
+
 ## [3.0.1] — 2026-12-25
 
 ### Added

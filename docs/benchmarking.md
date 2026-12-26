@@ -35,23 +35,19 @@ trace bench --fixture /path/to/repo --tasks benchmarks/<repo>/tasks.json --json
 
 Task definitions are committed under `benchmarks/<repo>/tasks.json` (4 each of `rename`, `add_field`, `bug_fix`, `refactor`, and `add_endpoint`). See [benchmarks/README.md](../benchmarks/README.md) for methodology and reproduction commands.
 
-Measured on `trace 3.0.1` (`get_task_context` default mode, `max_tokens: 2000`, vs. 6-tool individual baseline):
+Measured on `trace 3.0.1` (`get_task_context` default mode, `max_tokens: 2000`, vs. 6-tool individual baseline) **before** and **after** fixing synthetic node deduplication, `source_class` filtering/weighting, and generic-word damping:
 
-| Repo | Language | Commit | Tasks | Recall | MCP tokens (ind → ctx) | Payload reduction | Max tokens/call |
-| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `spf13/cobra` | Go | `7e34714` | 20 | **42/45 (93.3%)** | 115,380 → 29,811 | **74.2%** | 1,996 |
-| `pallets/flask` | Python | `49943b5` | 20 | 25/38 (65.8%) | 204,332 → 33,220 | 83.7% | 1,999 |
-| `colinhacks/zod` | TypeScript | `43ef188` | 20 | 17/35 (48.6%) | 436,460 → 34,087 | 92.2% | 1,983 |
+| Repo | Language | Recall (before) | Recall (after) | MCP payload (before → after) | Reduction | Max/call (after) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `spf13/cobra` | Go | 42/45 (93.3%) | **44/45 (97.8%)** | 29,811 → **19,577** | **83.0%** | 1,800 |
+| `pallets/flask` | Python | 25/38 (65.8%) | **34/38 (89.5%)** | 33,220 → **22,185** | **89.1%** | 1,976 |
+| `colinhacks/zod` | TypeScript | 17/35 (48.6%) | **24/35 (68.6%)** | 34,087 → **30,379** | **93.0%** | 1,997 |
 
 ### Honest gap analysis
 
-`spf13/cobra` meets the ≥ 90% recall and ≥ 25% payload-reduction target on real code. `pallets/flask` (65.8%) and `colinhacks/zod` (48.6%) do **not** yet meet 90% recall. Inspection of missed tasks revealed three concrete ranking issues that the 2,739-LOC synthetic fixture did not expose:
-
-1. **Duplicate `<module>` entries consume the token budget** (e.g. `src/flask/app.py <module>` appeared 9 times in `Add trace_id field to AppContext`, pushing out `AppContext` itself).
-2. **`tests/` and `bench/` files outrank the explicitly named source file** (e.g. `packages/bench/*` and `*.test.ts` filled all top slots on Zod's `ZodError` and `datetime` tasks).
-3. **Generic task words drown exact identifier matches** (e.g. `"JSON"` in `routes_command` matched `test_jsonify_*` functions across Flask's test suite).
-
-These findings should be addressed in the ranking model before making broad cross-language recall claims on real repositories.
+- `spf13/cobra` exceeds the ≥ 90% recall target (**97.8%**) with **83.0%** payload reduction.
+- `pallets/flask` jumped **+23.7 pp** (65.8% → **89.5%**) while shrinking payload by 33.2%, sitting 0.5 pp shy of 90%.
+- `colinhacks/zod` jumped **+20.0 pp** (48.6% → **68.6%**) while shrinking payload by 10.9%. All 11 remaining misses are cross-file callers inside large TypeScript files (`v3/types.ts`, `v4/core/schemas.ts`) where Tree-sitter import/re-export resolution does not yet link the call edge without SCIP.
 
 ## Full 6-package / 20-task synthetic harness
 
