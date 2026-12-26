@@ -832,6 +832,15 @@ static TOOLS: &[ToolSpec] = &[
         handler: tool_find_service_endpoint,
     },
     ToolSpec {
+        name: "get_column_impact",
+        title: "Get column impact",
+        description: "Trace data-flow edges for a database column (e.g. `users.email`) across SQL/Prisma schemas, ORM models, HTTP handlers, readers, and writers. Requires `[infra] enabled = true`.",
+        read_only: true,
+        idempotent: true,
+        schema: schema_get_column_impact,
+        handler: tool_get_column_impact,
+    },
+    ToolSpec {
         name: "assess_change_risk",
         title: "Assess change risk",
         description: "Score change risk (low/medium/high/critical) for a symbol or file from blast radius, complexity, 90-day git churn, heuristic test coverage, and coupling. Requires `[risk] enabled = true`.",
@@ -988,7 +997,9 @@ pub fn is_tool_enabled(name: &str, cfg: &crate::config::TraceConfig) -> bool {
             cfg.guardrails.pre_edit_gate
         }
         "check_duplication" => cfg.guardrails.duplicate_detection,
-        "list_infra" | "get_infra_impact" | "find_service_endpoint" => cfg.infra.enabled,
+        "list_infra" | "get_infra_impact" | "find_service_endpoint" | "get_column_impact" => {
+            cfg.infra.enabled
+        }
         "assess_change_risk" | "compare_branches" | "get_uncovered_callers" => cfg.risk.enabled,
         "list_projects" | "find_cross_repo_callers" | "get_cross_repo_impact" => {
             cfg.topology.enabled
@@ -1967,6 +1978,23 @@ fn tool_get_infra_impact(s: &Server, _: &Session, a: &Args) -> ToolResult {
     let graph = s.graph()?;
     let ig = crate::infra::get_infra_impact(&s.root, &graph, file);
     serde_json::to_value(ig).map_err(|e| e.to_string())
+}
+
+fn schema_get_column_impact() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "column": { "type": "string", "description": "Database column (e.g. `users.email`)" }
+        },
+        "required": ["column"],
+    })
+}
+
+fn tool_get_column_impact(s: &Server, _: &Session, a: &Args) -> ToolResult {
+    crate::infra::require_enabled(&s.root)?;
+    let column = a.required_str("column")?;
+    let report = crate::dataflow::get_column_impact(&s.root, column);
+    Ok(serde_json::to_value(report).unwrap_or_else(|_| json!({})))
 }
 
 fn tool_find_service_endpoint(s: &Server, _: &Session, a: &Args) -> ToolResult {
@@ -3273,6 +3301,7 @@ mod tests {
             "list_infra",
             "get_infra_impact",
             "find_service_endpoint",
+            "get_column_impact",
             "assess_change_risk",
             "compare_branches",
             "get_uncovered_callers",

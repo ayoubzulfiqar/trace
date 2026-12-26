@@ -32,7 +32,7 @@ To keep agent tool selection accurate, `tools/list` only registers optional tool
 | `[topology] enabled = true` | `list_projects`, `find_cross_repo_callers`, `get_cross_repo_impact` |
 | `[guardrails] pre_edit_gate = true` | `check_edit_safe`, `check_rename`, `check_architecture_drift` |
 | `[guardrails] duplicate_detection = true` | `check_duplication` |
-| `[infra] enabled = true` | `list_infra`, `get_infra_impact`, `find_service_endpoint` |
+| `[infra] enabled = true` | `list_infra`, `get_infra_impact`, `find_service_endpoint`, `get_column_impact` |
 | `[risk] enabled = true` | `assess_change_risk`, `compare_branches`, `get_uncovered_callers` |
 | `[telemetry] enabled = true` | `analyze_perf` |
 

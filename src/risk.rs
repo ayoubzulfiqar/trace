@@ -620,6 +620,7 @@ pub fn assess_change_risk(
         adr_status = Some(adr_rec.status.clone());
         recommendations.push(format!("review ADR-{} ({}) before change", adr_rec.id, adr_rec.title));
     }
+    recommendations.extend(crate::dataflow::column_write_recommendations(root, target));
 
     RiskReport {
         target: target.to_string(),
