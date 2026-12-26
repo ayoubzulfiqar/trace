@@ -39,10 +39,15 @@ trace scip ingest index.scip --lang java
 
 ## Zod TypeScript SCIP findings
 
-Running `scip-typescript index --no-progress-bar packages/zod` against `colinhacks/zod` (`43ef188`) produced a 16 MB `index.scip` (`337` documents, `20,182` definitions, **`90,163` `scip_resolved` edges**). On the 20-task Zod benchmark, recall stayed **`24/35 (68.6%)`** (same as Tree-sitter-only; `validateFallback` was newly recovered while `getParsedType` fell past the 2,000-token budget; baseline individual payload grew `436,460 → 1,992,039` while `get_task_context` stayed `35,392` = **98.2% smaller**, max `1,989/call`).
+Running `scip-typescript index --no-progress-bar packages/zod` against `colinhacks/zod` (`43ef188`) produced a 16 MB `index.scip` (`337` documents, `20,182` definitions, **`90,163` `scip_resolved` edges**).
 
-Inspection of `scip_edges` exposed three concrete TypeScript SCIP patterns that `extract_scip_edges` does not yet resolve cleanly:
+After fixing innermost `enclosing_range` attribution (`1e16334`) and filtering object-literal property definitions (`e11ecba`):
+- **Property-suffix caller leaks (`checks0:`, `value1:`, `path3:`):** **`0`** across all `90,163` edges.
+- **Unmodified 20-task Zod benchmark:** Recall **`24/35 (68.6%)`**, individual MCP tokens `2,214,064 → 35,460` (**`98.4%` smaller**, max `1,993/call`).
 
-1. **Nested closure/helper attribution:** `scip-typescript` resolved `cleanRegex` callers correctly to `packages/zod/src/v4/core/schemas.ts`, but `extract_scip_edges` attributes occurrences to the nearest top-level exported definition (`$ZodUnion`, `$ZodOptional`, `$ZodNullable`) rather than the nested helper functions (`handleUnionResults`, `handleOptionalResult`).
-2. **Object-literal property definitions leaking as callers:** Local anonymous property descriptors (e.g. `checks0:`, `value1:`, `path3:`) are emitted as SCIP definitions inside test/schema files and picked up as enclosing caller names.
-3. **Namespace/barrel re-exports (`objectUtil.mergeShapes`):** `mergeShapes` returned `0` `scip_edges` rows because namespace-exported/re-exported helper references use descriptor paths that are not yet matched back to the local symbol name.
+### Residual gap (honest analysis)
+
+Recall stayed below 85% (`68.6%`) for two distinct reasons:
+
+1. **Ground-truth mismatch from original Phase 1.1 grep authoring:** In `packages/zod/src/v4/core/schemas.ts`, `cleanRegex` is actually called inside `util.defineLazyInternal(inst, "pattern", ...)` within `$ZodUnion` (line 2516), `$ZodOptional` (line 3987), and `$ZodNullable` (line 4078) — **not** inside sibling functions `handleUnionResults` (line 2462) or `handleOptionalResult` (line 3965). SCIP resolved the real callers accurately; the unchanged `tasks.json` still lists the sibling function names.
+2. **Namespace/barrel re-exports & high-fan-out truncation:** `objectUtil.mergeShapes` still yields `0` `scip_edges` rows, and high-fan-out `getParsedType` SCIP edges push its own definition past the 2,000-token budget.
