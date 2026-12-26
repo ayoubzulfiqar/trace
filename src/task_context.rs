@@ -29,6 +29,60 @@ pub const MIN_MAX_TOKENS: usize = 64;
 /// Maximum allowed token budget.
 pub const MAX_MAX_TOKENS: usize = 32_000;
 
+/// Slack threshold allowing a borderline entry that overshoots `max_tokens` by
+/// less than 50 tokens to swap out the least-relevant already-included entry.
+pub const BUDGET_SLACK_TOKENS: usize = 50;
+
+/// Fill `payload.entries` from `ranked_entries` within `budget`.
+/// When adding the next entry exceeds `budget` by less than `BUDGET_SLACK_TOKENS`,
+/// evict the least-relevant already-included entry (if doing so restores fit)
+/// so the borderline entry is preserved.
+pub fn fill_budget_with_slack(
+    payload: &mut TaskContext,
+    ranked_entries: Vec<ContextEntry>,
+    budget: usize,
+) {
+    let toks = |p: &TaskContext| {
+        serde_json::to_string(p)
+            .map(|s| estimate_tokens(&s))
+            .unwrap_or(0)
+    };
+    for entry in ranked_entries {
+        let entry_score = entry.relevance_score;
+        payload.entries.push(entry);
+        let cur = toks(payload);
+        if cur > budget {
+            let overshoot = cur - budget;
+            if overshoot < BUDGET_SLACK_TOKENS && payload.entries.len() > 1 {
+                let last = payload.entries.len() - 1;
+                if let Some((drop_idx, drop_score)) = payload.entries[..last]
+                    .iter()
+                    .enumerate()
+                    .min_by(|(ia, a), (ib, b)| {
+                        a.relevance_score
+                            .partial_cmp(&b.relevance_score)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| ib.cmp(ia))
+                    })
+                    .map(|(i, e)| (i, e.relevance_score))
+                {
+                    if drop_score < entry_score {
+                        let removed = payload.entries.remove(drop_idx);
+                        if toks(payload) <= budget {
+                            payload.truncated = true;
+                            continue;
+                        }
+                        payload.entries.insert(drop_idx, removed);
+                    }
+                }
+            }
+            payload.entries.pop();
+            payload.truncated = true;
+            break;
+        }
+    }
+}
+
 /// One ranked entry returned by `get_task_context`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ContextEntry {
@@ -1263,7 +1317,7 @@ pub fn build_task_context(
     );
 
     // Fill the budget strictly from the top of the ranked list and stop at
-    // the first entry that does not fit (no backfilling with lower-ranked entries).
+    // the first entry that does not fit (with slack swap for < BUDGET_SLACK_TOKENS overshoot).
     let mut payload = TaskContext {
         summary: base_summary,
         entries: Vec::new(),
@@ -1271,14 +1325,7 @@ pub fn build_task_context(
         truncated: false,
         risk_summary: None,
     };
-    for entry in ranked_entries {
-        payload.entries.push(entry);
-        if current_tokens(&payload) > budget {
-            payload.entries.pop();
-            payload.truncated = true;
-            break;
-        }
-    }
+    fill_budget_with_slack(&mut payload, ranked_entries, budget);
     if trace_cfg.risk.enabled {
         if let Some(top) = payload.entries.first() {
             let target = if top.symbol == "<module>" {
@@ -1455,5 +1502,45 @@ mod tests {
         assert!(tight.truncated);
         assert_eq!(tight.entries[0].symbol, "caller_b");
         assert!(!tight.entries.iter().any(|e| e.symbol == "helper_c"));
+    }
+
+    #[test]
+    fn budget_slack_includes_borderline_entry_and_drops_lowest_ranked() {
+        let mk = |sym: &str, score: f64| ContextEntry {
+            file: format!("src/{sym}.rs"),
+            symbol: sym.to_string(),
+            line_range: [1, 10],
+            kind: "function".to_string(),
+            rationale: "matched fixture".to_string(),
+            relevance_score: score,
+            resolution_tier: None,
+            retrieval_signals: None,
+            adrs: Vec::new(),
+        };
+        let high = mk("high_entry", 0.90);
+        let low = mk("lowest_entry", 0.15);
+        let borderline = mk("borderline_entry", 0.50);
+
+        // Compute budget so `high + low` fits, while `high + low + borderline`
+        // overshoots by ~1..49 tokens (< BUDGET_SLACK_TOKENS).
+        let mut probe = TaskContext {
+            summary: "s".into(),
+            entries: vec![high.clone(), low.clone(), borderline.clone()],
+            suggested_next_tools: Vec::new(),
+            truncated: false,
+            risk_summary: None,
+        };
+        let full_tok = estimate_tokens(&serde_json::to_string(&probe).unwrap());
+        let budget = full_tok - 20;
+
+        probe.entries.clear();
+        probe.truncated = false;
+        fill_budget_with_slack(&mut probe, vec![high, low, borderline], budget);
+
+        let syms: Vec<&str> = probe.entries.iter().map(|e| e.symbol.as_str()).collect();
+        assert!(syms.contains(&"high_entry"), "syms={syms:?}");
+        assert!(syms.contains(&"borderline_entry"), "syms={syms:?}");
+        assert!(!syms.contains(&"lowest_entry"), "syms={syms:?}");
+        assert!(probe.truncated);
     }
 }
