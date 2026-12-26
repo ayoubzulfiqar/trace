@@ -292,3 +292,97 @@ fn scip_expansion_resolves_java_go_rust_csharp_and_kotlin_overloads() {
         assert_language_overload_scip_resolved(case);
     }
 }
+
+#[test]
+fn trace_bench_and_mcp_merge_scip_edges_identically() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("src/formatters.ts"),
+        "export class StringFormatter {\n  format(v: string): string { return v; }\n}\nexport class NumberFormatter {\n  format(v: number): string { return String(v); }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("src/app.ts"),
+        "import { NumberFormatter } from './formatters';\nexport function render(fmt: NumberFormatter) {\n  return fmt.format(42);\n}\n",
+    )
+    .unwrap();
+
+    let mut idx = Index::new();
+    let mut doc_defs = Document::new();
+    doc_defs.relative_path = "src/formatters.ts".into();
+    doc_defs.language = "TypeScript".into();
+    let mut def_num = Occurrence::new();
+    def_num.range = vec![4, 2, 8];
+    def_num.symbol = "scip-typescript npm app 1.0 `formatters.ts`/NumberFormatter#format().".into();
+    def_num.symbol_roles = SymbolRole::Definition as i32;
+    doc_defs.occurrences.push(def_num);
+    idx.documents.push(doc_defs);
+
+    let mut doc_app = Document::new();
+    doc_app.relative_path = "src/app.ts".into();
+    doc_app.language = "TypeScript".into();
+    let mut def_render = Occurrence::new();
+    def_render.range = vec![1, 16, 22];
+    def_render.symbol = "scip-typescript npm app 1.0 `app.ts`/render().".into();
+    def_render.symbol_roles = SymbolRole::Definition as i32;
+    doc_app.occurrences.push(def_render);
+    let mut call_occ = Occurrence::new();
+    call_occ.range = vec![2, 13, 19];
+    call_occ.symbol = "scip-typescript npm app 1.0 `formatters.ts`/NumberFormatter#format().".into();
+    call_occ.symbol_roles = 0;
+    doc_app.occurrences.push(call_occ);
+    idx.documents.push(doc_app);
+
+    let scip_file = dir.path().join("index.scip");
+    std::fs::write(&scip_file, idx.write_to_bytes().unwrap()).unwrap();
+
+    let mut cfg = TraceConfig::default();
+    cfg.scip.enabled = true;
+    cfg.save(dir.path()).unwrap();
+    scip_ingest::ingest_scip_file(dir.path(), &scip_file, "typescript").unwrap();
+
+    let tasks_file = dir.path().join("tasks.json");
+    std::fs::write(
+        &tasks_file,
+        serde_json::to_string_pretty(&json!([
+            {
+                "label": "update NumberFormatter.format",
+                "task_description": "Update NumberFormatter.format in src/formatters.ts",
+                "expected_symbols": ["format", "render"],
+                "target_symbol": "NumberFormatter.format",
+                "target_file": "src/formatters.ts"
+            }
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let bench = trace::dx::run_bench_with_tasks(Some(dir.path()), Some(&tasks_file)).unwrap();
+    let server = Server::new(dir.path().to_path_buf());
+    let mut session = init(&server);
+    let (mcp_ctx, err) = call_tool(
+        &server,
+        &mut session,
+        "get_task_context",
+        json!({
+            "task_description": "Update NumberFormatter.format in src/formatters.ts",
+            "max_tokens": 2000
+        }),
+    );
+    assert!(!err, "{mcp_ctx}");
+    let mcp_scip_count = mcp_ctx["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["resolution_tier"] == "scip_resolved")
+        .count();
+    let mcp_tokens = trace::task_context::estimate_tokens(&serde_json::to_string(&mcp_ctx).unwrap());
+
+    assert!(mcp_scip_count >= 1, "expected scip_resolved entry in MCP: {mcp_ctx}");
+    assert_eq!(bench.recall_hits, bench.recall_total, "{bench:?}");
+    assert_eq!(
+        bench.rows[0].mcp_ctx_tokens, mcp_tokens,
+        "trace bench and MCP get_task_context must produce identical SCIP-merged payloads"
+    );
+}
