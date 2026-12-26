@@ -236,6 +236,11 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Import real line-level test coverage reports (lcov.info, coverage.json, coverage.xml)
+    Coverage {
+        #[command(subcommand)]
+        action: CoverageAction,
+    },
     /// Audit agent configuration files (CLAUDE.md, AGENTS.md, .cursorrules, opencode.json, ...)
     AuditConfig {
         /// Project root (default: discovered from the current directory)
@@ -338,6 +343,21 @@ enum TopologyAction {
     /// Index all registered projects into .trace/topology.sqlite
     Scan {
         /// Workspace root (default: discovered from the current directory)
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CoverageAction {
+    /// Import lcov.info, pytest-cov coverage.json, or Cobertura coverage.xml
+    Import {
+        /// Path to the coverage report file
+        path: PathBuf,
+        /// Project root (default: discovered from the current directory)
         #[arg(long)]
         root: Option<PathBuf>,
         /// Machine-readable output
@@ -620,6 +640,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
             tasks,
             json,
         } => return bench_cmd(fixture, tasks, json),
+        Commands::Coverage { action } => match action {
+            CoverageAction::Import { path, root, json } => {
+                return coverage_import_cmd(resolve_root(root)?, path, json)
+            }
+        },
         Commands::AuditConfig { root, json } => {
             return audit_config_cmd(resolve_root(root)?, json)
         }
@@ -1474,6 +1499,20 @@ fn usefulness_reset_cmd(root: PathBuf, as_json: bool) -> Result<ExitCode> {
         println!("{}", serde_json::to_string_pretty(&json!({ "deleted": deleted }))?);
     } else {
         println!("Cleared {deleted} usefulness record(s).");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn coverage_import_cmd(root: PathBuf, path: PathBuf, as_json: bool) -> Result<ExitCode> {
+    let report =
+        trace::risk::import_coverage_report(&root, &path).map_err(anyhow::Error::msg)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Imported {} coverage: {} file(s), {} line(s) stored in symbol_line_coverage",
+            report.format, report.files_seen, report.lines_stored
+        );
     }
     Ok(ExitCode::SUCCESS)
 }

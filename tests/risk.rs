@@ -187,3 +187,55 @@ fn team_decision_memory_surfaces_adrs_in_task_context_and_risk_reports() {
         "expected superseding decision recommendation: {risk}"
     );
 }
+
+#[test]
+fn imported_lcov_coverage_sets_zero_coverage_and_lists_uncovered_callers() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("src/pay.rs"),
+        "pub fn charge(cents: u64) -> bool {\n    cents > 0\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("src/api.rs"),
+        "use crate::pay::charge;\npub fn checkout() -> bool {\n    charge(100)\n}\n",
+    )
+    .unwrap();
+    let lcov = dir.path().join("lcov.info");
+    std::fs::write(
+        &lcov,
+        "TN:\nSF:src/pay.rs\nDA:1,0\nDA:2,0\nDA:3,0\nend_of_record\nSF:src/api.rs\nDA:2,0\nDA:3,0\nDA:4,0\nend_of_record\n",
+    )
+    .unwrap();
+
+    let mut cfg = TraceConfig::default();
+    cfg.risk.enabled = true;
+    cfg.save(dir.path()).unwrap();
+
+    let report = trace::risk::import_coverage_report(dir.path(), &lcov).unwrap();
+    assert_eq!(report.format, "lcov");
+    assert_eq!(report.lines_stored, 6);
+
+    let server = Server::new(dir.path().to_path_buf());
+    let mut session = init(&server);
+    let (risk, err) = call_tool(
+        &server,
+        &mut session,
+        "assess_change_risk",
+        json!({ "symbol_or_file": "charge" }),
+    );
+    assert!(!err, "{risk}");
+    assert_eq!(risk["coverage"], 0.0, "expected 0.0 coverage from lcov: {risk}");
+
+    let (uncov, err) = call_tool(
+        &server,
+        &mut session,
+        "get_uncovered_callers",
+        json!({ "symbol": "charge" }),
+    );
+    assert!(!err, "{uncov}");
+    assert_eq!(uncov["total"], 1, "{uncov}");
+    assert_eq!(uncov["uncovered_callers"][0]["caller"], "checkout");
+    assert_eq!(uncov["uncovered_callers"][0]["source"], "line_coverage");
+}

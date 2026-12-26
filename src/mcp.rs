@@ -850,6 +850,15 @@ static TOOLS: &[ToolSpec] = &[
         handler: tool_compare_branches,
     },
     ToolSpec {
+        name: "get_uncovered_callers",
+        title: "Get uncovered callers",
+        description: "Find callers of a symbol that are themselves uncovered (uses imported line coverage when available, else convention heuristic). Requires `[risk] enabled = true`.",
+        read_only: true,
+        idempotent: true,
+        schema: schema_get_uncovered_callers,
+        handler: tool_get_uncovered_callers,
+    },
+    ToolSpec {
         name: "audit_config",
         title: "Audit agent configs",
         description: "Scan CLAUDE.md, AGENTS.md, .cursorrules, .cursor/rules/, .aider.conf.yml, and opencode.json for dead paths, oversized configs, unknown MCP tool names, and duplicate instructions.",
@@ -980,7 +989,7 @@ pub fn is_tool_enabled(name: &str, cfg: &crate::config::TraceConfig) -> bool {
         }
         "check_duplication" => cfg.guardrails.duplicate_detection,
         "list_infra" | "get_infra_impact" | "find_service_endpoint" => cfg.infra.enabled,
-        "assess_change_risk" | "compare_branches" => cfg.risk.enabled,
+        "assess_change_risk" | "compare_branches" | "get_uncovered_callers" => cfg.risk.enabled,
         "list_projects" | "find_cross_repo_callers" | "get_cross_repo_impact" => {
             cfg.topology.enabled
         }
@@ -1973,6 +1982,24 @@ fn tool_assess_change_risk(s: &Server, _: &Session, a: &Args) -> ToolResult {
     let graph = s.graph()?;
     let report = crate::risk::assess_change_risk(&s.root, &graph, target);
     serde_json::to_value(report).map_err(|e| e.to_string())
+}
+
+fn schema_get_uncovered_callers() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "symbol": { "type": "string", "description": "Target symbol name" }
+        },
+        "required": ["symbol"],
+    })
+}
+
+fn tool_get_uncovered_callers(s: &Server, _: &Session, a: &Args) -> ToolResult {
+    crate::risk::require_enabled(&s.root)?;
+    let symbol = a.required_str("symbol")?;
+    let graph = s.graph.read().unwrap();
+    let callers = crate::risk::get_uncovered_callers(&s.root, &graph, symbol);
+    Ok(json!({ "symbol": symbol, "total": callers.len(), "uncovered_callers": callers }))
 }
 
 fn tool_compare_branches(s: &Server, _: &Session, a: &Args) -> ToolResult {
@@ -3248,6 +3275,7 @@ mod tests {
             "find_service_endpoint",
             "assess_change_risk",
             "compare_branches",
+            "get_uncovered_callers",
             "list_projects",
             "find_cross_repo_callers",
             "get_cross_repo_impact",

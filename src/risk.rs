@@ -27,9 +27,271 @@ pub struct RiskSummary {
     pub level: String, // "low" | "medium" | "high" | "critical"
     pub factors: RiskFactors,
     pub recommendations: Vec<String>,
+    /// Real line-range coverage ratio (0.0..=1.0) when a coverage report has been imported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<f64>,
     /// Status of the most relevant ADR referencing this symbol/file, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adr_status: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoverageImportReport {
+    pub format: String,
+    pub files_seen: usize,
+    pub lines_stored: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UncoveredCaller {
+    pub file: String,
+    pub caller: String,
+    pub line: usize,
+    pub coverage: Option<f64>,
+    pub source: String, // "line_coverage" | "convention_heuristic"
+}
+
+fn norm_cov_path(root: &Path, raw: &str) -> String {
+    let cleaned = raw.trim().replace('\\', "/");
+    let root_str = root.to_string_lossy().replace('\\', "/");
+    let rel = cleaned
+        .strip_prefix(&root_str)
+        .map(|s| s.trim_start_matches('/'))
+        .unwrap_or(&cleaned);
+    normalize_rel(rel)
+}
+
+type CoverageRows = Vec<(String, usize, i64)>;
+
+fn parse_lcov(root: &Path, content: &str) -> (usize, CoverageRows) {
+    let mut current: Option<String> = None;
+    let mut files = HashSet::new();
+    let mut rows = Vec::new();
+    for line in content.lines() {
+        let t = line.trim();
+        if let Some(sf) = t.strip_prefix("SF:") {
+            let rel = norm_cov_path(root, sf);
+            files.insert(rel.clone());
+            current = Some(rel);
+        } else if let Some(da) = t.strip_prefix("DA:") {
+            if let Some(file) = &current {
+                let mut parts = da.split(',');
+                if let (Some(ln), Some(hits)) = (parts.next(), parts.next()) {
+                    if let (Ok(l), Ok(h)) = (ln.trim().parse::<usize>(), hits.trim().parse::<i64>()) {
+                        rows.push((file.clone(), l, h));
+                    }
+                }
+            }
+        } else if t == "end_of_record" {
+            current = None;
+        }
+    }
+    (files.len(), rows)
+}
+
+fn parse_pytest_cov_json(root: &Path, content: &str) -> Result<(usize, CoverageRows), String> {
+    let val: serde_json::Value =
+        serde_json::from_str(content).map_err(|e| format!("invalid coverage.json: {e}"))?;
+    let files_obj = val
+        .get("files")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "coverage.json missing top-level `files` object".to_string())?;
+    let mut rows = Vec::new();
+    for (path, info) in files_obj {
+        let rel = norm_cov_path(root, path);
+        if let Some(exec) = info.get("executed_lines").and_then(|v| v.as_array()) {
+            for ln in exec {
+                if let Some(l) = ln.as_u64() {
+                    rows.push((rel.clone(), l as usize, 1));
+                }
+            }
+        }
+        if let Some(miss) = info.get("missing_lines").and_then(|v| v.as_array()) {
+            for ln in miss {
+                if let Some(l) = ln.as_u64() {
+                    rows.push((rel.clone(), l as usize, 0));
+                }
+            }
+        }
+    }
+    Ok((files_obj.len(), rows))
+}
+
+fn extract_xml_attr(tag: &str, name: &str) -> Option<String> {
+    let needle = format!("{name}=\"");
+    let start = tag.find(&needle)? + needle.len();
+    let end = tag[start..].find('"')? + start;
+    Some(tag[start..end].to_string())
+}
+
+fn parse_cobertura_xml(root: &Path, content: &str) -> (usize, CoverageRows) {
+    let mut current: Option<String> = None;
+    let mut files = HashSet::new();
+    let mut rows = Vec::new();
+    for line in content.lines() {
+        let t = line.trim();
+        if t.starts_with("<class ") {
+            if let Some(fname) = extract_xml_attr(t, "filename") {
+                let rel = norm_cov_path(root, &fname);
+                files.insert(rel.clone());
+                current = Some(rel);
+            }
+        } else if t.starts_with("</class>") {
+            current = None;
+        } else if t.starts_with("<line ") {
+            if let Some(file) = &current {
+                if let (Some(num), Some(hits)) = (
+                    extract_xml_attr(t, "number"),
+                    extract_xml_attr(t, "hits"),
+                ) {
+                    if let (Ok(l), Ok(h)) = (num.parse::<usize>(), hits.parse::<i64>()) {
+                        rows.push((file.clone(), l, h));
+                    }
+                }
+            }
+        }
+    }
+    (files.len(), rows)
+}
+
+/// Import line-level test coverage from `lcov.info`, pytest-cov `coverage.json`,
+/// or Cobertura `coverage.xml` into `symbol_line_coverage`.
+pub fn import_coverage_report(root: &Path, report_path: &Path) -> Result<CoverageImportReport, String> {
+    let content = std::fs::read_to_string(report_path)
+        .map_err(|e| format!("failed to read {}: {e}", report_path.display()))?;
+    let trimmed = content.trim_start();
+    let fname = report_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let (format, files_seen, rows) = if fname.ends_with(".json") || trimmed.starts_with('{') {
+        let (f, r) = parse_pytest_cov_json(root, &content)?;
+        ("pytest-cov-json", f, r)
+    } else if fname.ends_with(".xml") || trimmed.starts_with("<?xml") || trimmed.starts_with("<coverage") {
+        let (f, r) = parse_cobertura_xml(root, &content);
+        ("cobertura-xml", f, r)
+    } else {
+        let (f, r) = parse_lcov(root, &content);
+        ("lcov", f, r)
+    };
+
+    let db_path = root.join(".trace/trace.db");
+    let mut store = TraceStore::open(&db_path).map_err(|e| e.to_string())?;
+    let tx = store.conn.transaction().map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM symbol_line_coverage", [])
+        .map_err(|e| e.to_string())?;
+    {
+        let mut stmt = tx
+            .prepare_cached(
+                "INSERT OR REPLACE INTO symbol_line_coverage (file, line, hits) VALUES (?1, ?2, ?3)",
+            )
+            .map_err(|e| e.to_string())?;
+        for (file, line, hits) in &rows {
+            stmt.execute(params![file, *line as i64, *hits])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+
+    Ok(CoverageImportReport {
+        format: format.to_string(),
+        files_seen,
+        lines_stored: rows.len(),
+    })
+}
+
+/// Compute real line-range coverage (0.0..=1.0) for a symbol/file when coverage data exists.
+pub fn lookup_line_coverage(root: &Path, graph: &StructuralGraph, target: &str) -> Option<f64> {
+    let db_path = root.join(".trace/trace.db");
+    if !db_path.is_file() {
+        return None;
+    }
+    let store = TraceStore::open(&db_path).ok()?;
+    let norm = normalize_rel(target);
+    let ranges: Vec<(String, usize, usize)> = if graph.contains_file(&norm) {
+        let lines = std::fs::read_to_string(root.join(&norm))
+            .map(|c| c.lines().count())
+            .unwrap_or(1);
+        vec![(norm, 1, lines.max(1))]
+    } else {
+        graph
+            .definitions(target)
+            .into_iter()
+            .map(|d| (d.file.to_string(), d.line, d.end_line.max(d.line)))
+            .collect()
+    };
+    if ranges.is_empty() {
+        return None;
+    }
+
+    let mut total = 0usize;
+    let mut covered = 0usize;
+    for (file, start, end) in ranges {
+        let row: Result<(i64, i64), _> = store.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN hits > 0 THEN 1 ELSE 0 END), 0)
+             FROM symbol_line_coverage
+             WHERE file = ?1 AND line >= ?2 AND line <= ?3",
+            params![file, start as i64, end as i64],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        );
+        if let Ok((t, c)) = row {
+            total += t.max(0) as usize;
+            covered += c.max(0) as usize;
+        }
+    }
+    if total == 0 {
+        None
+    } else {
+        Some(((covered as f64 / total as f64) * 1000.0).round() / 1000.0)
+    }
+}
+
+/// Find callers of `symbol` that are themselves uncovered (real line coverage when
+/// imported, falling back to convention-based test-reference detection).
+pub fn get_uncovered_callers(
+    root: &Path,
+    graph: &StructuralGraph,
+    symbol: &str,
+) -> Vec<UncoveredCaller> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (edge, _) in graph.find_callers(symbol) {
+        if is_test_file(&edge.from_file) {
+            continue;
+        }
+        let caller = edge.caller.to_string();
+        if !seen.insert((edge.from_file.to_string(), caller.clone())) {
+            continue;
+        }
+        if let Some(cov) = lookup_line_coverage(root, graph, &caller) {
+            if cov == 0.0 {
+                out.push(UncoveredCaller {
+                    file: edge.from_file.to_string(),
+                    caller,
+                    line: edge.line,
+                    coverage: Some(cov),
+                    source: "line_coverage".to_string(),
+                });
+            }
+        } else {
+            let has_test = graph
+                .find_callers(&caller)
+                .into_iter()
+                .any(|(e, _)| is_test_file(&e.from_file));
+            if !has_test {
+                out.push(UncoveredCaller {
+                    file: edge.from_file.to_string(),
+                    caller,
+                    line: edge.line,
+                    coverage: None,
+                    source: "convention_heuristic".to_string(),
+                });
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -263,6 +525,7 @@ pub fn assess_change_risk(
             }
         }
     }
+    let real_coverage = lookup_line_coverage(root, graph, target);
     let test_coverage = test_files.len();
     let coupling = scip_coupling * 2 + ts_coupling;
 
@@ -287,7 +550,7 @@ pub fn assess_change_risk(
     } else if complexity >= 5 {
         points += 1;
     }
-    if test_coverage == 0 {
+    if real_coverage.is_some_and(|c| c == 0.0) || (real_coverage.is_none() && test_coverage == 0) {
         points += 2;
     }
     if coupling >= 6 {
@@ -370,6 +633,7 @@ pub fn assess_change_risk(
                 coupling,
             },
             recommendations,
+            coverage: real_coverage,
             adr_status,
         },
     }

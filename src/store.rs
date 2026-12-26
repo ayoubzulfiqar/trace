@@ -22,7 +22,7 @@ use std::time::Duration;
 const INDEX_CHUNK: usize = 1024;
 
 /// Schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i32 = 5;
+pub const SCHEMA_VERSION: i32 = 6;
 
 /// Version 1: the original schema (kept verbatim so old databases upgrade).
 const SCHEMA_V1: &str = r#"
@@ -172,6 +172,16 @@ CREATE TABLE IF NOT EXISTS trace_telemetry (
 );
 
 CREATE INDEX IF NOT EXISTS idx_trace_telemetry_tool ON trace_telemetry(tool, timestamp_ms);
+"#;
+
+/// Schema v6: imported real line-level test coverage (lcov / pytest-cov JSON / Cobertura XML).
+const SCHEMA_V6: &str = r#"
+CREATE TABLE IF NOT EXISTS symbol_line_coverage (
+    file TEXT NOT NULL,
+    line INTEGER NOT NULL,
+    hits INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (file, line)
+) WITHOUT ROWID;
 "#;
 
 /// Does this error mean the file on disk is not a usable database?
@@ -346,6 +356,9 @@ impl TraceStore {
         }
         if version < 5 {
             tx.execute_batch(SCHEMA_V5)?;
+        }
+        if version < 6 {
+            tx.execute_batch(SCHEMA_V6)?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()
