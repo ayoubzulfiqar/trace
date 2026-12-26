@@ -990,6 +990,54 @@ pub fn build_task_context(
         })
         .collect();
 
+    // Optional role-scoped reweighting for shared team graph views (no IAM):
+    // - "security" emphasizes auth/crypto/secret/permission symbols
+    // - "reviewer" emphasizes files modified in `git diff --name-only`
+    let role = trace_cfg.shared_graph.role.trim().to_ascii_lowercase();
+    let changed_files: HashSet<String> = if role == "reviewer" {
+        std::process::Command::new("git")
+            .args(["diff", "--name-only"])
+            .current_dir(root)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .map(|l| l.trim().replace('\\', "/"))
+                    .filter(|l| !l.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        HashSet::new()
+    };
+    if role == "security" || role == "reviewer" {
+        const SECURITY_TERMS: &[&str] = &[
+            "auth", "token", "secret", "crypto", "jwt", "password", "permission", "rbac", "hash",
+            "session", "sign", "verify",
+        ];
+        for (_bucket, entry) in &mut scored {
+            let mut boost = 0.0;
+            if role == "security" {
+                let hay = format!("{} {}", entry.file, entry.symbol).to_ascii_lowercase();
+                if SECURITY_TERMS.iter().any(|t| hay.contains(t)) {
+                    boost = 0.15;
+                }
+            } else if role == "reviewer" && changed_files.contains(&entry.file) {
+                boost = 0.15;
+            }
+            if boost > 0.0 {
+                entry.relevance_score = ((entry.relevance_score + boost).clamp(0.0, 1.0) * 100.0).round() / 100.0;
+                if entry.rationale.is_empty() {
+                    entry.rationale = format!("role:{role}");
+                } else {
+                    entry.rationale.push_str(&format!("; role:{role}"));
+                }
+            }
+        }
+    }
+
     // Sort strictly by evidence tier first, then composite score, then deterministic tie-breakers.
     scored.sort_by(|(ba, a), (bb, b)| {
         ba.priority()

@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const SNAPSHOT_FILE: &str = "snapshot.sqlite";
+pub const TOPOLOGY_SNAPSHOT_FILE: &str = "topology.sqlite";
 pub const MANIFEST_FILE: &str = "manifest.json";
 
 /// Metadata stored alongside `snapshot.sqlite`.
@@ -32,6 +33,9 @@ pub struct SnapshotManifest {
     pub projects: Vec<String>,
     pub file_count: usize,
     pub symbol_count: usize,
+    /// True when a read-only `topology.sqlite` snapshot is bundled alongside `snapshot.sqlite`.
+    #[serde(default)]
+    pub has_topology: bool,
     /// Present when the publisher configured a shared auth token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_token_hash: Option<String>,
@@ -135,6 +139,26 @@ pub fn publish_snapshot(
         }
     }
 
+    let local_topo = root.join(crate::topology::TOPOLOGY_DB_REL);
+    let has_topology = if local_topo.is_file() {
+        let topo_dest = destination.join(TOPOLOGY_SNAPSHOT_FILE);
+        if topo_dest.exists() {
+            let _ = std::fs::remove_file(&topo_dest);
+        }
+        let topo_conn = Connection::open_with_flags(
+            &local_topo,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| format!("failed to open {}: {e}", local_topo.display()))?;
+        let topo_esc = topo_dest.display().to_string().replace('\'', "''");
+        topo_conn
+            .execute_batch(&format!("VACUUM INTO '{topo_esc}'"))
+            .map_err(|e| format!("failed to export topology snapshot via VACUUM INTO: {e}"))?;
+        true
+    } else {
+        false
+    };
+
     let manifest = SnapshotManifest {
         version: 1,
         snapshot_hash,
@@ -144,6 +168,7 @@ pub fn publish_snapshot(
         projects,
         file_count: stats.files,
         symbol_count: stats.symbols,
+        has_topology,
         auth_token_hash: auth_token.filter(|t| !t.is_empty()).map(hash_token),
     };
 
@@ -192,6 +217,17 @@ pub fn connect(
     cfg.shared_graph.auth_token = auth_token;
     cfg.save(root)?;
     Ok(manifest)
+}
+
+/// Return the path to a bundled read-only `topology.sqlite` snapshot when in
+/// connected mode and the snapshot directory contains one.
+pub fn topology_snapshot_path(cfg: &SharedGraphConfig) -> Option<PathBuf> {
+    if !cfg.enabled {
+        return None;
+    }
+    let loc = cfg.location.as_deref().filter(|s| !s.trim().is_empty())?;
+    let path = Path::new(loc).join(TOPOLOGY_SNAPSHOT_FILE);
+    path.is_file().then_some(path)
 }
 
 /// Revert `root` to local-only indexing.

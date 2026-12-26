@@ -43,7 +43,46 @@ While connected, `trace` opens `snapshot.sqlite` **read-only** (`SQLITE_OPEN_REA
 
 ### Tool availability in connected mode
 
-Single-repo structural queries (`get_task_context`, `find_symbol`, `find_callers`, `find_callees`, `get_symbol_outline`, `get_imports`, `find_importers`, `find_impact`, `find_cycles`, `list_routes`, `get_repo_overview`) are served read-only from `snapshot.sqlite`. Cross-repo topology tools (`list_projects`, `find_cross_repo_callers`, `get_cross_repo_impact`) require a local daemon with `.trace/topology.sqlite` and return an explicit error while connected.
+Single-repo structural queries (`get_task_context`, `find_symbol`, `find_callers`, `find_callees`, `get_symbol_outline`, `get_imports`, `find_importers`, `find_impact`, `find_cycles`, `list_routes`, `get_repo_overview`) are served read-only from `snapshot.sqlite`.
+
+When the publisher also has `.trace/topology.sqlite`, `trace publish` bundles it as `topology.sqlite` inside the snapshot directory and sets `"has_topology": true` in `manifest.json`. Connected instances can then call `list_projects`, `find_cross_repo_callers`, and `get_cross_repo_impact` read-only **without re-indexing**. If no `topology.sqlite` is bundled, those tools return an explicit error directing the user to run `trace disconnect`.
+
+### Role-scoped views (no IAM)
+
+Set `role` under `[shared_graph]` in `.trace/config.toml` to reweight `get_task_context` for your workflow (filtering/ranking only — no access control):
+
+- `engineer` *(default)* — unchanged ranking
+- `reviewer` — boosts files modified in `git diff --name-only`
+- `security` — boosts auth, token, secret, crypto, permission, and session symbols
+
+### Publish-on-CI recipe (GitHub Actions)
+
+```yaml
+name: publish-trace-snapshot
+on:
+  push:
+    branches: [main]
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install trace
+        run: curl -fsSL https://raw.githubusercontent.com/ayoubzulfiqar/trace/main/install.sh | sh
+      - name: Publish snapshot
+        env:
+          TRACE_GRAPH_TOKEN: ${{ secrets.TRACE_GRAPH_TOKEN }}
+        run: |
+          trace scan --root .
+          trace publish --to ./trace-snapshot --token "$TRACE_GRAPH_TOKEN"
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: trace-snapshot
+          path: ./trace-snapshot/
+```
+
+Teams using S3-compatible storage can replace the final step with `aws s3 sync ./trace-snapshot/ s3://my-bucket/trace-snapshot/`.
 
 ### Disconnect (revert to local-only)
 

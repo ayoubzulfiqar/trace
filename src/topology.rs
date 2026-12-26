@@ -317,6 +317,23 @@ impl TopologyStore {
     }
 
     pub fn open_for_root(root: &Path) -> Result<Self, String> {
+        if let Ok(cfg) = TraceConfig::load(root) {
+            if let Some(snap_topo) = crate::shared_graph::topology_snapshot_path(&cfg.shared_graph)
+            {
+                let conn = Connection::open_with_flags(
+                    &snap_topo,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+                .map_err(|e| {
+                    format!(
+                        "failed to open read-only topology snapshot {}: {e}",
+                        snap_topo.display()
+                    )
+                })?;
+                return Ok(Self { conn });
+            }
+        }
         Self::open(&root.join(TOPOLOGY_DB_REL))
     }
 
@@ -1026,13 +1043,16 @@ pub fn scan_topology(root: &Path) -> Result<TopologyScanStats, String> {
     Ok(stats)
 }
 
-/// Return an error when `[topology] enabled` is not turned on or when running
-/// in shared-graph connected mode (snapshots do not include `.trace/topology.sqlite`).
+/// Return an error when `[topology] enabled` is not turned on, or when running
+/// in shared-graph connected mode without a bundled `topology.sqlite` snapshot.
 pub fn require_enabled(root: &Path) -> Result<(), String> {
     let cfg = TraceConfig::load(root)?;
     if cfg.shared_graph.enabled {
+        if crate::shared_graph::topology_snapshot_path(&cfg.shared_graph).is_some() {
+            return Ok(());
+        }
         return Err(
-            "topology tools require a local daemon with .trace/topology.sqlite and are not available in shared-graph connected mode; run `trace disconnect` to revert to local mode"
+            "topology tools require a local daemon with .trace/topology.sqlite and are not available in shared-graph connected mode without a bundled topology snapshot; run `trace disconnect` to revert to local mode"
                 .to_string(),
         );
     }

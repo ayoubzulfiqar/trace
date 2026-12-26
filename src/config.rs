@@ -106,10 +106,17 @@ pub struct SharedGraphConfig {
     /// Optional shared secret token for read-only snapshot serving checks.
     #[serde(default)]
     pub auth_token: Option<String>,
+    /// Role-scoped view for `get_task_context` ranking (`engineer` | `reviewer` | `security`).
+    #[serde(default = "default_shared_graph_role")]
+    pub role: String,
 }
 
 fn default_max_staleness_secs() -> u64 {
     3600
+}
+
+fn default_shared_graph_role() -> String {
+    "engineer".to_string()
 }
 
 impl Default for SharedGraphConfig {
@@ -119,6 +126,7 @@ impl Default for SharedGraphConfig {
             location: None,
             max_staleness_secs: default_max_staleness_secs(),
             auth_token: None,
+            role: default_shared_graph_role(),
         }
     }
 }
