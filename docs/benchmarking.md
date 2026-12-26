@@ -35,19 +35,34 @@ trace bench --fixture /path/to/repo --tasks benchmarks/<repo>/tasks.json --json
 
 Task definitions are committed under `benchmarks/<repo>/tasks.json` (4 each of `rename`, `add_field`, `bug_fix`, `refactor`, and `add_endpoint`). See [benchmarks/README.md](../benchmarks/README.md) for methodology and reproduction commands.
 
-Measured on `trace 3.0.1` (`get_task_context` default mode, `max_tokens: 2000`, vs. 6-tool individual baseline) **before** and **after** fixing synthetic node deduplication, `source_class` filtering/weighting, and generic-word damping:
+Measured on `trace 3.0.1` (`get_task_context` default mode, `max_tokens: 2000`, vs. 6-tool individual baseline):
 
-| Repo | Language | Recall (before) | Recall (after) | MCP payload (before → after) | Reduction | Max/call (after) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `spf13/cobra` | Go | 42/45 (93.3%) | **44/45 (97.8%)** | 29,811 → **19,577** | **83.0%** | 1,800 |
-| `pallets/flask` | Python | 25/38 (65.8%) | **34/38 (89.5%)** | 33,220 → **22,185** | **89.1%** | 1,976 |
-| `colinhacks/zod` | TypeScript | 17/35 (48.6%) | **24/35 (68.6%)** *(Tree-sitter & SCIP)* | 34,087 → **30,379** (TS) / **35,460** (SCIP) | **93.0%** (TS) / **98.4%** (SCIP) | 1,997 (TS) / 1,993 (SCIP) |
+| Repo | Language | Mode | Recall | Individual tokens | `get_task_context` tokens | Max/call |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| `spf13/cobra` | Go | Tree-sitter only | **44/45 (97.8%)** | 115,380 | 19,577 | 1,800 |
+| `pallets/flask` | Python | Tree-sitter only | **34/38 (89.5%)** | 204,332 | 22,185 | 1,976 |
+| `colinhacks/zod` | TypeScript | Tree-sitter only | 25/33 (75.8%) | 436,460 | 30,426 | 1,997 |
+| `colinhacks/zod` | TypeScript | SCIP enabled (`90,163` edges) | **27/33 (81.8%)** | 2,214,064 | 35,460 | 1,993 |
 
-### Honest gap analysis
+> Context cost stayed flat at ~35k tokens. The individual-tool baseline grew because SCIP now resolves more callers per query, which increases the number of files an agent would need to read if using individual tools. The 98.4% reduction is arithmetically correct but reflects a larger baseline, not a better tool.
 
-- `spf13/cobra` exceeds the ≥ 90% recall target (**97.8%**) with **83.0%** payload reduction.
-- `pallets/flask` jumped **+23.7 pp** (65.8% → **89.5%**) while shrinking payload by 33.2%, sitting 0.5 pp shy of 90%.
-- `colinhacks/zod` jumped **+20.0 pp** (48.6% → **68.6%**) with Tree-sitter-only and stayed **24/35 (68.6%)** after fixing innermost `enclosing_range` attribution and eliminating all property-suffix caller leaks (`0` leaks across `90,163` `scip_resolved` edges; `2,214,064 → 35,460`, **98.4% smaller**). Residual misses are explained in [docs/scip.md](scip.md#zod-typescript-scip-findings) (`cleanRegex` actually lives inside `$ZodUnion`/`$ZodOptional`/`$ZodNullable`, not sibling helpers `handleUnionResults`/`handleOptionalResult`, plus `objectUtil.mergeShapes` namespace re-exports).
+### Three-language status (`≥ 85%`?)
+
+**Not all three are ≥ 85% yet:**
+- `spf13/cobra` (Go): **97.8%** (meets ≥ 85%)
+- `pallets/flask` (Python): **89.5%** (meets ≥ 85%)
+- `colinhacks/zod` (TypeScript): **81.8%** with SCIP (**75.8%** Tree-sitter-only) — **3.2 pp shy of 85%**
+
+### Per-task Zod comparison (audited ground truth at `43ef188`)
+
+After auditing `benchmarks/zod/tasks.json` (see [benchmarks/zod/README.md](../benchmarks/zod/README.md#corrections-ground-truth-audit-at-43ef188)):
+
+- **Moved from miss to hit with SCIP:**
+  - `rename cleanRegex`: `1/3` (Tree-sitter) → **`3/3`** (SCIP recovered `$ZodUnion`, `$ZodOptional`)
+  - `rename escapeRegex`: `2/3` (Tree-sitter) → **`3/3`** (SCIP recovered `$ZodEnum`)
+- **Displaced by budget with SCIP:**
+  - `fix getParsedType null`: `2/2` (Tree-sitter) → `1/2` (SCIP pushed `getParsedType` past the 2,000-token budget)
+- **Remaining misses (both modes):** `ZodIntersection`, `ZodCatch`, `ZodString`, `_safeEncodeAsync`, `_encode`
 
 ## Full 6-package / 20-task synthetic harness
 
