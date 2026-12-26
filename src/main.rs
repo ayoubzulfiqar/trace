@@ -86,10 +86,16 @@ enum Commands {
         /// Also check for circular module imports
         #[arg(long)]
         cycles: bool,
+        /// Fail if any symbol in the checked files has transitive blast radius above this threshold
+        #[arg(long)]
+        max_blast_radius: Option<usize>,
+        /// Output format: text, json, or github-actions
+        #[arg(long, default_value = "text")]
+        format: String,
         /// Stamp vouch_status on the active checkpoint based on the check result
         #[arg(long)]
         vouch: bool,
-        /// Machine-readable output
+        /// Machine-readable output (shorthand for --format json)
         #[arg(long)]
         json: bool,
     },
@@ -500,9 +506,21 @@ fn run(cli: Cli) -> Result<ExitCode> {
             root,
             strict,
             cycles,
+            max_blast_radius,
+            format,
             vouch,
             json,
-        } => return check(resolve_root(root)?, files, strict, cycles, vouch, json),
+        } => {
+            return check(
+                resolve_root(root)?,
+                files,
+                strict,
+                cycles,
+                max_blast_radius,
+                if json { "json".to_string() } else { format },
+                vouch,
+            )
+        }
         Commands::Status { root, json } => return status(resolve_root(root)?, json),
         Commands::Init {
             root,
@@ -673,8 +691,9 @@ fn check(
     files: Vec<String>,
     strict: bool,
     check_cycles: bool,
+    max_blast_radius: Option<usize>,
+    format: String,
     vouch: bool,
-    as_json: bool,
 ) -> Result<ExitCode> {
     let cwd = std::env::current_dir()?;
     let planned: Vec<PlannedFile> = if files.is_empty() {
@@ -704,7 +723,30 @@ fn check(
     } else {
         Vec::new()
     };
-    let failed = !result.allowed || (strict && result.warnings > 0) || !cycles.is_empty();
+    let mut blast_exceedances: Vec<(String, String, usize)> = Vec::new();
+    if let Some(limit) = max_blast_radius {
+        let (graph, _) = trace::scan::scan_repo(&root);
+        for pf in &planned {
+            let rel = pf
+                .path
+                .strip_prefix(&root.to_string_lossy().into_owned())
+                .unwrap_or(&pf.path)
+                .trim_start_matches('/')
+                .replace('\\', "/");
+            if let Some(idx) = graph.file(&rel) {
+                for sym in &idx.facts.symbols {
+                    let radius = graph.find_impact(&sym.name, 3).impacted_files.len();
+                    if radius > limit {
+                        blast_exceedances.push((rel.clone(), sym.name.clone(), radius));
+                    }
+                }
+            }
+        }
+    }
+    let failed = !result.allowed
+        || (strict && result.warnings > 0)
+        || !cycles.is_empty()
+        || !blast_exceedances.is_empty();
 
     if vouch {
         if let Ok(Some(_)) = trace::checkpoint::load_checkpoint(&root) {
@@ -723,57 +765,121 @@ fn check(
         }
     }
 
-    if as_json {
-        let mut out = serde_json::to_value(&result)?;
-        if check_cycles {
-            out["cycles"] = json!(cycles);
+    match format.as_str() {
+        "json" => {
+            let mut out = serde_json::to_value(&result)?;
+            if check_cycles {
+                out["cycles"] = json!(cycles);
+            }
+            if max_blast_radius.is_some() {
+                out["blast_radius_exceeded"] = json!(blast_exceedances
+                    .iter()
+                    .map(|(f, s, r)| json!({ "file": f, "symbol": s, "blast_radius": r }))
+                    .collect::<Vec<_>>());
+            }
+            println!("{}", serde_json::to_string_pretty(&out)?);
         }
-        println!("{}", serde_json::to_string_pretty(&out)?);
-    } else {
-        for v in &result.violations {
-            let location = match v.line {
-                Some(line) if !v.file.is_empty() => format!("{}:{line}", v.file),
-                _ if !v.file.is_empty() => v.file.clone(),
-                _ => "(config)".to_string(),
-            };
-            let severity = match v.severity {
-                Severity::Error => "error",
-                Severity::Warning => "warning",
-                Severity::Info => "info",
-            };
-            let message = if v.message.is_empty() {
-                String::new()
-            } else {
-                format!(" — {}", v.message)
-            };
-            println!(
-                "{location}: {severity}[{}]: {}{message}",
-                v.rule_id, v.detail
-            );
-        }
-        for cycle in &cycles {
-            println!("cycle: {}", cycle.join(" -> "));
-        }
-        for rejected in &result.rejected_files {
-            eprintln!("skipped: {rejected}");
-        }
-        if result.rules_loaded == 0 && result.config_error.is_none() && !check_cycles {
-            println!("No architectural rules defined (.architectural-rules.json/.yaml or [[rules]] in trace.toml).");
-        } else {
-            println!(
-                "{}: {} error(s), {} warning(s), {} info across {} file(s) and {} rule(s){}",
-                if failed { "FAILED" } else { "OK" },
-                result.errors,
-                result.warnings,
-                result.infos,
-                result.files_evaluated,
-                result.rules_loaded,
-                if check_cycles {
-                    format!(", {} cycle(s)", cycles.len())
-                } else {
+        "github-actions" => {
+            for v in &result.violations {
+                let level = match v.severity {
+                    Severity::Error => "error",
+                    Severity::Warning => "warning",
+                    Severity::Info => "notice",
+                };
+                let line_attr = v.line.map(|l| format!(",line={l}")).unwrap_or_default();
+                let file_attr = if v.file.is_empty() {
                     String::new()
+                } else {
+                    format!("file={}{line_attr},", v.file)
+                };
+                let msg = if v.message.is_empty() {
+                    v.detail.clone()
+                } else {
+                    format!("{} — {}", v.detail, v.message)
                 }
-            );
+                .replace('\n', " ");
+                println!("::{level} {file_attr}title=trace[{}]::{}", v.rule_id, msg);
+            }
+            for cycle in &cycles {
+                println!("::error title=trace[cycle]::{}", cycle.join(" -> "));
+            }
+            for (file, sym, radius) in &blast_exceedances {
+                println!(
+                    "::error file={file},title=trace[blast-radius]::Symbol `{sym}` blast radius {radius} exceeds threshold {}",
+                    max_blast_radius.unwrap_or(0)
+                );
+            }
+            if failed {
+                println!(
+                    "::error title=trace[summary]::{} error(s), {} warning(s), {} cycle(s), {} blast-radius violation(s)",
+                    result.errors,
+                    result.warnings,
+                    cycles.len(),
+                    blast_exceedances.len()
+                );
+            }
+        }
+        _ => {
+            for v in &result.violations {
+                let location = match v.line {
+                    Some(line) if !v.file.is_empty() => format!("{}:{line}", v.file),
+                    _ if !v.file.is_empty() => v.file.clone(),
+                    _ => "(config)".to_string(),
+                };
+                let severity = match v.severity {
+                    Severity::Error => "error",
+                    Severity::Warning => "warning",
+                    Severity::Info => "info",
+                };
+                let message = if v.message.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", v.message)
+                };
+                println!(
+                    "{location}: {severity}[{}]: {}{message}",
+                    v.rule_id, v.detail
+                );
+            }
+            for cycle in &cycles {
+                println!("cycle: {}", cycle.join(" -> "));
+            }
+            for (file, sym, radius) in &blast_exceedances {
+                println!(
+                    "{file}: error[blast-radius]: `{sym}` blast radius {radius} exceeds threshold {}",
+                    max_blast_radius.unwrap_or(0)
+                );
+            }
+            for rejected in &result.rejected_files {
+                eprintln!("skipped: {rejected}");
+            }
+            if result.rules_loaded == 0
+                && result.config_error.is_none()
+                && !check_cycles
+                && max_blast_radius.is_none()
+            {
+                println!("No architectural rules defined (.architectural-rules.json/.yaml or [[rules]] in trace.toml).");
+            } else {
+                println!(
+                    "{}: {} error(s), {} warning(s), {} info across {} file(s) and {} rule(s){}{}",
+                    if failed { "FAILED" } else { "OK" },
+                    result.errors,
+                    result.warnings,
+                    result.infos,
+                    result.files_evaluated,
+                    result.rules_loaded,
+                    if check_cycles {
+                        format!(", {} cycle(s)", cycles.len())
+                    } else {
+                        String::new()
+                    },
+                    if max_blast_radius.is_some() {
+                        format!(", {} blast-radius violation(s)", blast_exceedances.len())
+                    } else {
+                        String::new()
+                    }
+                );
+            }
         }
     }
     Ok(if failed {

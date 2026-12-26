@@ -1,0 +1,25 @@
+# Drop-in GitLab CI gate template for `trace`.
+stages:
+  - check
+
+trace-check:
+  stage: check
+  image: debian:bookworm-slim
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends curl ca-certificates git
+    - curl -fsSL https://raw.githubusercontent.com/ayoubzulfiqar/trace/main/install.sh | TRACE_NO_SETUP=1 sh
+    - export PATH="$HOME/.local/bin:$PATH"
+  script:
+    - |
+      if [ -n "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME" ]; then
+        git fetch origin "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME" --depth=50
+        FILES=$(git diff --name-only --diff-filter=ACMR "origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}...HEAD")
+        if [ -n "$FILES" ]; then
+          trace check --strict --cycles --format text $FILES
+        fi
+      else
+        trace check --strict --cycles --format text
+      fi
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'

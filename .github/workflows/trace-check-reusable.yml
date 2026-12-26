@@ -1,0 +1,85 @@
+# Reusable GitHub Actions workflow for enforcing `trace` architectural rules on PRs.
+name: trace-check
+
+on:
+  workflow_call:
+    inputs:
+      strict:
+        type: boolean
+        default: true
+      cycles:
+        type: boolean
+        default: true
+      max_blast_radius:
+        type: number
+        default: 0
+      comment_pr:
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install trace
+        run: curl -fsSL https://raw.githubusercontent.com/ayoubzulfiqar/trace/main/install.sh | TRACE_NO_SETUP=1 sh
+
+      - name: Collect changed files
+        id: changed
+        run: |
+          if [ -n "${{ github.base_ref }}" ]; then
+            FILES="$(git diff --name-only --diff-filter=ACMR "origin/${{ github.base_ref }}...HEAD" | tr '\n' ' ')"
+          else
+            FILES=""
+          fi
+          echo "files=${FILES}" >> "$GITHUB_OUTPUT"
+
+      - name: Run trace check (annotations)
+        id: trace
+        continue-on-error: true
+        run: |
+          ARGS=""
+          if [ "${{ inputs.strict }}" = "true" ]; then ARGS="$ARGS --strict"; fi
+          if [ "${{ inputs.cycles }}" = "true" ]; then ARGS="$ARGS --cycles"; fi
+          if [ "${{ inputs.max_blast_radius }}" -gt 0 ]; then ARGS="$ARGS --max-blast-radius ${{ inputs.max_blast_radius }}"; fi
+          trace check $ARGS --format json ${{ steps.changed.outputs.files }} > trace-report.json || true
+          trace check $ARGS --format github-actions ${{ steps.changed.outputs.files }}
+
+      - name: Comment on PR
+        if: inputs.comment_pr && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const report = JSON.parse(fs.readFileSync('trace-report.json', 'utf8'));
+            const errs = report.errors || 0;
+            const warns = report.warnings || 0;
+            const cycles = (report.cycles || []).length;
+            const blast = (report.blast_radius_exceeded || []).length;
+            const status = (errs > 0 || cycles > 0 || blast > 0) ? 'FAILED' : 'PASSED';
+            const body = [
+              `### trace architecture gate: **${status}**`,
+              '',
+              `- Errors: **${errs}**`,
+              `- Warnings: **${warns}**`,
+              `- Dependency cycles: **${cycles}**`,
+              `- Blast-radius exceedances: **${blast}**`,
+            ].join('\n');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body,
+            });
+
+      - name: Enforce exit status
+        if: steps.trace.outcome == 'failure'
+        run: exit 1
