@@ -48,4 +48,8 @@ After fixing innermost `enclosing_range` attribution (`1e16334`), filtering obje
 ### Residual gaps
 
 1. **Namespace/barrel re-exports:** `objectUtil.mergeShapes` still yields `0` `scip_edges` rows.
-2. **High-fan-out budget:** `getParsedType` SCIP edges still push its own definition past the 2,000-token budget (`fix getParsedType null`: `2/2` Tree-sitter → `1/2` SCIP).
+2. **High-fan-out ranking (not slack):** `getParsedType` SCIP displacement (`fix getParsedType null`: `2/2` Tree-sitter → `1/2` SCIP) is a **ranking** issue, not a `BUDGET_SLACK_TOKENS` issue (`BUDGET_SLACK_TOKENS = 50` left unchanged). Diagnostic output on `max_tokens = 2000`:
+   - Returned payload: `2,078` estimated tokens (`34` entries, `truncated = true`, delta `-78`).
+   - Lowest-ranked included entry: `ZodParsedType` (`kind = callee`, `score = 0.56`, `~56` tok).
+   - Displaced `getParsedType` (`v3/helpers/util.ts`): rank `#57` (`score = 0.35`, `~64` tok, `tier = None`), strictly behind `0.81` `scip_resolved` callers and `0.56` callees (amplified by substring matches on `"typed"` and `"arrays"` in the task text).
+   - Because `0.35 < 0.56`, the eviction rule rightly never fires — increasing `BUDGET_SLACK_TOKENS` would not recover `getParsedType`.
