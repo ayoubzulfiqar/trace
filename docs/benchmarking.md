@@ -41,13 +41,13 @@ Measured on `trace 3.0.1` (`get_task_context` default mode, `max_tokens: 2000`, 
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | `spf13/cobra` | Go | 42/45 (93.3%) | **44/45 (97.8%)** | 29,811 → **19,577** | **83.0%** | 1,800 |
 | `pallets/flask` | Python | 25/38 (65.8%) | **34/38 (89.5%)** | 33,220 → **22,185** | **89.1%** | 1,976 |
-| `colinhacks/zod` | TypeScript | 17/35 (48.6%) | **24/35 (68.6%)** | 34,087 → **30,379** | **93.0%** | 1,997 |
+| `colinhacks/zod` | TypeScript | 17/35 (48.6%) | **24/35 (68.6%)** *(Tree-sitter & SCIP)* | 34,087 → **30,379** (TS) / **35,392** (SCIP) | **93.0%** (TS) / **98.2%** (SCIP) | 1,997 (TS) / 1,989 (SCIP) |
 
 ### Honest gap analysis
 
 - `spf13/cobra` exceeds the ≥ 90% recall target (**97.8%**) with **83.0%** payload reduction.
 - `pallets/flask` jumped **+23.7 pp** (65.8% → **89.5%**) while shrinking payload by 33.2%, sitting 0.5 pp shy of 90%.
-- `colinhacks/zod` jumped **+20.0 pp** (48.6% → **68.6%**) while shrinking payload by 10.9%. All 11 remaining misses are cross-file callers inside large TypeScript files (`v3/types.ts`, `v4/core/schemas.ts`) where Tree-sitter import/re-export resolution does not yet link the call edge without SCIP.
+- `colinhacks/zod` jumped **+20.0 pp** (48.6% → **68.6%**) with Tree-sitter-only and stayed **24/35 (68.6%)** with **90,163** live `scip-typescript` edges ingested (`1,992,039 → 35,392`, **98.2% smaller**). `scip-typescript` *did* resolve the cross-file callers (`$ZodUnion`, `$ZodOptional`, `$ZodNullable`), but `extract_scip_edges` attributed them to enclosing constructors instead of nested helper functions (`handleUnionResults`, `handleOptionalResult`), leaked property names (`checks0:`, `value1:`), and missed `objectUtil.mergeShapes`. See [docs/scip.md](scip.md#zod-typescript-scip-findings).
 
 ## Full 6-package / 20-task synthetic harness
 

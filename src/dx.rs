@@ -448,7 +448,17 @@ pub fn run_bench_with_tasks(
         )
     };
 
-    let (graph, _) = scan_repo(&root);
+    let (mut graph, _) = scan_repo(&root);
+    if TraceConfig::load(&root).is_ok_and(|c| c.scip.enabled) {
+        let db_path = root.join(".trace/trace.db");
+        if db_path.is_file() {
+            if let Ok(store) = TraceStore::open(&db_path) {
+                if let Ok(scip_edges) = store.load_scip_edges() {
+                    crate::scip_ingest::merge_scip_edges_into_graph(&mut graph, &scip_edges);
+                }
+            }
+        }
+    }
     let mut rows = Vec::new();
     let mut total_hits = 0usize;
     let mut total_gt = 0usize;
