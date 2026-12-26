@@ -118,3 +118,72 @@ fn risk_scoring_branch_diff_and_task_context_risk_summary_work() {
     assert!(!err, "{ctx}");
     assert!(ctx["risk_summary"].is_object(), "expected risk_summary: {ctx}");
 }
+
+#[test]
+fn team_decision_memory_surfaces_adrs_in_task_context_and_risk_reports() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::create_dir_all(dir.path().join("docs/decisions")).unwrap();
+    std::fs::write(
+        dir.path().join("src/auth.rs"),
+        "pub fn verify_token(tok: &str) -> bool { !tok.is_empty() }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("docs/decisions/0001-token-verification.md"),
+        "---\nid: \"0001\"\ntitle: Token verification policy\nstatus: Superseded\ndate: 2026-01-01\n---\n\n## Context\nLegacy check in verify_token.\n\n## Decision\nUse HMAC-SHA256 inside verify_token.\n",
+    )
+    .unwrap();
+
+    let mut cfg = TraceConfig::default();
+    cfg.risk.enabled = true;
+    cfg.save(dir.path()).unwrap();
+
+    let server = Server::new(dir.path().to_path_buf());
+    let mut session = init(&server);
+
+    let (found, err) = call_tool(
+        &server,
+        &mut session,
+        "find_decisions_for_symbol",
+        json!({ "symbol": "verify_token" }),
+    );
+    assert!(!err, "{found}");
+    assert_eq!(found["total"], 1, "{found}");
+    assert_eq!(found["decisions"][0]["adr_id"], "0001");
+    assert_eq!(found["decisions"][0]["status"], "Superseded");
+
+    let (ctx, err) = call_tool(
+        &server,
+        &mut session,
+        "get_task_context",
+        json!({ "task_description": "Modify verify_token" }),
+    );
+    assert!(!err, "{ctx}");
+    let entries = ctx["entries"].as_array().unwrap();
+    assert!(
+        entries.iter().any(|e| {
+            e["adrs"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|d| d["adr_id"] == "0001"))
+        }),
+        "expected ADR metadata on task_context entry: {ctx}"
+    );
+
+    let (risk, err) = call_tool(
+        &server,
+        &mut session,
+        "assess_change_risk",
+        json!({ "symbol_or_file": "verify_token" }),
+    );
+    assert!(!err, "{risk}");
+    assert_eq!(risk["adr_status"], "Superseded", "{risk}");
+    assert!(
+        risk["recommendations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.as_str().unwrap_or("").contains("superseding decision")),
+        "expected superseding decision recommendation: {risk}"
+    );
+}

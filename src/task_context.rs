@@ -45,6 +45,9 @@ pub struct ContextEntry {
     /// Optional hybrid retrieval signal breakdown (present only when `[retrieval] hybrid = true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retrieval_signals: Option<crate::retrieval::RetrievalSignals>,
+    /// Linked ADRs referencing this symbol or file (omitted when none exist).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adrs: Vec<crate::adr::AdrSummary>,
 }
 
 /// Compact response payload for `get_task_context`.
@@ -985,6 +988,7 @@ pub fn build_task_context(
                     relevance_score: rounded,
                     resolution_tier: rec.resolution_tier,
                     retrieval_signals,
+                    adrs: Vec::new(),
                 },
             )
         })
@@ -1100,8 +1104,24 @@ pub fn build_task_context(
         }
     };
 
+    // Attach linked ADRs only when the project actually has ADR files (zero
+    // payload overhead when no ADRs exist).
+    let has_adrs = !crate::adr::list_decisions(root).is_empty();
+    let attach_adrs = |entries: &mut [ContextEntry]| {
+        if !has_adrs {
+            return;
+        }
+        for entry in entries.iter_mut() {
+            if entry.symbol != "<module>" {
+                entry.adrs =
+                    crate::adr::find_decisions_for_symbol(root, &entry.symbol, Some(&entry.file));
+            }
+        }
+    };
+
     let mut headroom_entries = apply_cap(MAX_PER_FILE_BUCKET_HEADROOM);
     attach_top_signals(&mut headroom_entries);
+    attach_adrs(&mut headroom_entries);
     let probe = TaskContext {
         summary: String::new(),
         entries: headroom_entries.clone(),
@@ -1114,6 +1134,7 @@ pub fn build_task_context(
     } else {
         let mut capped = apply_cap(MAX_PER_FILE_BUCKET);
         attach_top_signals(&mut capped);
+        attach_adrs(&mut capped);
         capped
     };
 

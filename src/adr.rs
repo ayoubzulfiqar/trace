@@ -849,6 +849,97 @@ pub fn search_decisions(root: &Path, query: &str) -> Vec<AdrRecord> {
     .collect()
 }
 
+/// Compact ADR reference attached to `get_task_context` entries and returned by
+/// `find_decisions_for_symbol`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdrSummary {
+    pub adr_id: String,
+    pub title: String,
+    pub decision_summary: String,
+    pub status: String,
+}
+
+fn contains_word(haystack: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let before_ok = abs == 0
+            || !haystack.as_bytes()[abs - 1].is_ascii_alphanumeric()
+                && haystack.as_bytes()[abs - 1] != b'_';
+        let end = abs + needle.len();
+        let after_ok = end == haystack.len()
+            || !haystack.as_bytes()[end].is_ascii_alphanumeric()
+                && haystack.as_bytes()[end] != b'_';
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn summarize_decision(text: &str) -> String {
+    let trimmed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if trimmed.len() <= 160 {
+        trimmed
+    } else {
+        let mut end = 157;
+        while !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &trimmed[..end])
+    }
+}
+
+/// Find ADRs that reference `symbol` (or optional `file`) in title, context,
+/// decision, consequences, or tags.
+pub fn find_decisions_for_symbol(
+    root: &Path,
+    symbol: &str,
+    file: Option<&str>,
+) -> Vec<AdrSummary> {
+    let simple = symbol.rsplit([':', '.']).next().unwrap_or(symbol).trim();
+    if simple.len() < 3 && file.is_none() {
+        return Vec::new();
+    }
+    let simple_lower = simple.to_ascii_lowercase();
+    let file_norm = file.map(|f| f.replace('\\', "/").to_ascii_lowercase());
+    let file_stem = file_norm.as_deref().and_then(|f| {
+        Path::new(f)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| n.len() >= 4)
+            .map(|n| n.to_string())
+    });
+
+    list_decisions(root)
+        .into_iter()
+        .filter(|r| {
+            let hay = format!(
+                "{} {} {} {} {}",
+                r.title,
+                r.context,
+                r.decision,
+                r.consequences,
+                r.tags.join(" ")
+            )
+            .to_ascii_lowercase();
+            let sym_hit = simple_lower.len() >= 3 && contains_word(&hay, &simple_lower);
+            let file_hit = file_norm
+                .as_deref()
+                .is_some_and(|f| f.len() >= 4 && hay.contains(f))
+                || file_stem.as_deref().is_some_and(|s| hay.contains(s));
+            sym_hit || file_hit
+        })
+        .map(|r| AdrSummary {
+            adr_id: r.id,
+            title: r.title,
+            decision_summary: summarize_decision(&r.decision),
+            status: r.status,
+        })
+        .collect()
+}
+
 /// Convert parsed ADR Markdown into a model::Decision (for the fact store).
 pub fn to_decision(record: &AdrRecord) -> Decision {
     let status: DecisionStatus = record.status.parse().unwrap_or_default();

@@ -28,7 +28,7 @@ To keep agent tool selection accurate, `tools/list` only registers optional tool
 
 | Config flag | Tools registered when `true` |
 | --- | --- |
-| *(always on — 22 core tools)* | `get_symbol_outline`, `find_symbol`, `find_callers`, `find_callees`, `get_imports`, `find_importers`, `list_routes`, `find_impact`, `find_cycles`, `get_repo_overview`, `get_task_context`, `audit_config`, `eval_plan`, `list_rules`, `search_decisions`, `record_decision`, `record_session`, `get_recent_history`, `get_file_history`, `trace_checkpoint`, `scan_repo`, `scan_incremental` |
+| *(always on — 23 core tools)* | `get_symbol_outline`, `find_symbol`, `find_callers`, `find_callees`, `get_imports`, `find_importers`, `list_routes`, `find_impact`, `find_cycles`, `get_repo_overview`, `get_task_context`, `audit_config`, `eval_plan`, `list_rules`, `search_decisions`, `record_decision`, `find_decisions_for_symbol`, `record_session`, `get_recent_history`, `get_file_history`, `trace_checkpoint`, `scan_repo`, `scan_incremental` |
 | `[topology] enabled = true` | `list_projects`, `find_cross_repo_callers`, `get_cross_repo_impact` |
 | `[guardrails] pre_edit_gate = true` | `check_edit_safe`, `check_rename`, `check_architecture_drift` |
 | `[guardrails] duplicate_detection = true` | `check_duplication` |

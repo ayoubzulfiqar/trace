@@ -904,6 +904,15 @@ static TOOLS: &[ToolSpec] = &[
         handler: tool_record_decision,
     },
     ToolSpec {
+        name: "find_decisions_for_symbol",
+        title: "Find decisions for symbol",
+        description: "Return ADRs that reference a given symbol (or optional file), including adr_id, title, decision_summary, and status.",
+        read_only: true,
+        idempotent: true,
+        schema: schema_find_decisions_for_symbol,
+        handler: tool_find_decisions_for_symbol,
+    },
+    ToolSpec {
         name: "record_session",
         title: "Record session",
         description: "Log what this session did — a summary plus the files touched and why — so later sessions can recover context. Calling again with the same session_id updates it.",
@@ -2284,6 +2293,24 @@ fn tool_list_rules(s: &Server, _: &Session, a: &Args) -> ToolResult {
 
 // ── Phase 3 handlers ───────────────────────────────────────────────────────────
 
+fn schema_find_decisions_for_symbol() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "symbol": { "type": "string", "description": "Symbol name to match against ADRs" },
+            "file": { "type": "string", "description": "Optional relative source file path" }
+        },
+        "required": ["symbol"],
+    })
+}
+
+fn tool_find_decisions_for_symbol(s: &Server, _: &Session, a: &Args) -> ToolResult {
+    let symbol = a.required_str("symbol")?;
+    let file = a.opt_str("file")?;
+    let decisions = adr::find_decisions_for_symbol(&s.root, symbol, file);
+    Ok(json!({ "symbol": symbol, "total": decisions.len(), "decisions": decisions }))
+}
+
 fn tool_search_decisions(s: &Server, _: &Session, a: &Args) -> ToolResult {
     let query = a.str("query")?.unwrap_or("");
     let status = a.opt_str("status")?;
@@ -3161,7 +3188,7 @@ mod tests {
         )
         .unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 22, "all feature flags off must expose <= 25 tools");
+        assert_eq!(tools.len(), 23, "all feature flags off must expose <= 25 tools");
         assert!(tools.len() <= 25);
         assert!(tools.iter().all(|t| t["inputSchema"]["type"] == "object"));
         assert!(tools.iter().all(|t| t.get("annotations").is_none()));
@@ -3209,7 +3236,7 @@ mod tests {
         };
 
         let default_tools = list_names(&server, &mut session);
-        assert_eq!(default_tools.len(), 22);
+        assert_eq!(default_tools.len(), 23);
         for gated in [
             "analyze_perf",
             "check_edit_safe",

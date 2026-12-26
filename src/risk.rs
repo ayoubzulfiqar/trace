@@ -27,6 +27,9 @@ pub struct RiskSummary {
     pub level: String, // "low" | "medium" | "high" | "critical"
     pub factors: RiskFactors,
     pub recommendations: Vec<String>,
+    /// Status of the most relevant ADR referencing this symbol/file, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adr_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -317,7 +320,31 @@ pub fn assess_change_risk(
             "high churn ({churn_90d} commits in 90d) — keep change minimal and verify with tests"
         ));
     }
-    if let Some((adr_rec, _)) = adr::search(
+    let linked_adrs = adr::find_decisions_for_symbol(root, target, files.first().map(String::as_str));
+    let mut adr_status: Option<String> = None;
+    if let Some(superseded) = linked_adrs
+        .iter()
+        .find(|a| a.status.eq_ignore_ascii_case("superseded"))
+    {
+        adr_status = Some(superseded.status.clone());
+        recommendations.push(format!(
+            "ADR-{} ({}) was superseded — review the superseding decision before changing `{target}`",
+            superseded.adr_id, superseded.title
+        ));
+    } else if let Some(first_adr) = linked_adrs.first() {
+        adr_status = Some(first_adr.status.clone());
+        if churn_90d >= 4 {
+            recommendations.push(format!(
+                "review ADR-{} ({}) before changing high-churn `{target}`",
+                first_adr.adr_id, first_adr.title
+            ));
+        } else {
+            recommendations.push(format!(
+                "review ADR-{} ({}) before change",
+                first_adr.adr_id, first_adr.title
+            ));
+        }
+    } else if let Some((adr_rec, _)) = adr::search(
         root,
         &SearchOptions {
             query: target,
@@ -327,6 +354,7 @@ pub fn assess_change_risk(
     )
     .first()
     {
+        adr_status = Some(adr_rec.status.clone());
         recommendations.push(format!("review ADR-{} ({}) before change", adr_rec.id, adr_rec.title));
     }
 
@@ -342,6 +370,7 @@ pub fn assess_change_risk(
                 coupling,
             },
             recommendations,
+            adr_status,
         },
     }
 }
