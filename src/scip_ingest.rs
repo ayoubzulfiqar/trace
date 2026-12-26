@@ -467,6 +467,38 @@ fn pick_innermost_caller(defs: &[(usize, Option<usize>, String)], line: usize) -
         .unwrap_or_else(|| MODULE_SCOPE.to_string())
 }
 
+/// Return true for SCIP property/field/variable definitions that represent
+/// object-literal data rather than callable code (`checks0:`, `Kind::Property`, etc.).
+fn is_property_like_caller(
+    raw_symbol: &str,
+    parsed_name: &str,
+    non_callable_props: &HashSet<String>,
+) -> bool {
+    parsed_name.ends_with(':') || non_callable_props.contains(raw_symbol)
+}
+
+fn collect_non_callable_properties(doc: &scip::types::Document) -> HashSet<String> {
+    use scip::types::symbol_information::Kind;
+    let mut props = HashSet::new();
+    for info in &doc.symbols {
+        let kind = info.kind.enum_value_or_default();
+        let is_data_kind = matches!(
+            kind,
+            Kind::Property
+                | Kind::Field
+                | Kind::Variable
+                | Kind::StaticProperty
+                | Kind::StaticField
+                | Kind::StaticVariable
+        );
+        let has_callable_suffix = info.symbol.ends_with("().") || info.symbol.contains("().");
+        if is_data_kind && !has_callable_suffix {
+            props.insert(info.symbol.clone());
+        }
+    }
+    props
+}
+
 /// Convert a decoded `scip::types::Index` into persisted [`ScipEdgeRecord`]s.
 pub fn extract_scip_edges(index: &Index, language: &str) -> (usize, Vec<ScipEdgeRecord>) {
     let lang = canonical_lang(language);
@@ -497,6 +529,7 @@ pub fn extract_scip_edges(index: &Index, language: &str) -> (usize, Vec<ScipEdge
 
     for doc in &index.documents {
         let file = normalize_rel(&doc.relative_path);
+        let non_callable_props = collect_non_callable_properties(doc);
         let mut doc_defs: Vec<(usize, Option<usize>, String)> = doc
             .occurrences
             .iter()
@@ -511,6 +544,9 @@ pub fn extract_scip_edges(index: &Index, language: &str) -> (usize, Vec<ScipEdge
                     None => (occurrence_line(&o.range), None),
                 };
                 let (q, name) = parse_scip_symbol(&o.symbol)?;
+                if is_property_like_caller(&o.symbol, &name, &non_callable_props) {
+                    return None;
+                }
                 let caller = match q {
                     Some(parent) => format!("{parent}.{name}"),
                     None => name,
@@ -847,5 +883,56 @@ mod tests {
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].callee, "cleanRegex");
         assert_eq!(edges[0].caller, "handleUnionResults");
+    }
+
+    #[test]
+    fn object_literal_property_definitions_do_not_leak_as_callers() {
+        use scip::types::symbol_information::Kind;
+        let mut idx = Index::new();
+        let mut doc = scip::types::Document::new();
+        doc.relative_path = "src/schema.ts".into();
+        doc.language = "TypeScript".into();
+
+        // Real enclosing function spanning lines 1..15.
+        let mut outer = scip::types::Occurrence::new();
+        outer.range = vec![0, 9, 20];
+        outer.enclosing_range = vec![0, 0, 14, 1];
+        outer.symbol = "scip-typescript npm zod 1.0 `schema.ts`/buildSchema().".into();
+        outer.symbol_roles = SymbolRole::Definition as i32;
+        doc.occurrences.push(outer);
+
+        // Suffix-colon property (`checks0:`) on line 3.
+        let mut prop_colon = scip::types::Occurrence::new();
+        prop_colon.range = vec![2, 4, 12];
+        prop_colon.enclosing_range = vec![2, 4, 6, 5];
+        prop_colon.symbol = "scip-typescript npm zod 1.0 `schema.ts`/checks0:.".into();
+        prop_colon.symbol_roles = SymbolRole::Definition as i32;
+        doc.occurrences.push(prop_colon);
+
+        // Kind::Property symbol (`meta`) with no callable suffix on line 4.
+        let mut prop_kind = scip::types::Occurrence::new();
+        prop_kind.range = vec![3, 4, 8];
+        prop_kind.enclosing_range = vec![3, 4, 5, 5];
+        prop_kind.symbol = "scip-typescript npm zod 1.0 `schema.ts`/meta.".into();
+        prop_kind.symbol_roles = SymbolRole::Definition as i32;
+        doc.occurrences.push(prop_kind);
+
+        let mut sym_info = scip::types::SymbolInformation::new();
+        sym_info.symbol = "scip-typescript npm zod 1.0 `schema.ts`/meta.".into();
+        sym_info.kind = Kind::Property.into();
+        doc.symbols.push(sym_info);
+
+        // Call on line 5 inside both property ranges.
+        let mut call = scip::types::Occurrence::new();
+        call.range = vec![4, 10, 16];
+        call.symbol = "scip-typescript npm zod 1.0 `util.ts`/encode().".into();
+        call.symbol_roles = 0;
+        doc.occurrences.push(call);
+
+        idx.documents.push(doc);
+        let (_, edges) = extract_scip_edges(&idx, "typescript");
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].caller, "buildSchema");
+        assert!(!edges.iter().any(|e| e.caller == "checks0:" || e.caller == "meta"));
     }
 }
