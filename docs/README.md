@@ -11,7 +11,7 @@ New here? Read [Getting started](USAGE.md). It takes about ten minutes.
 | Install trace and connect my agent | [Getting started](USAGE.md) |
 | Understand what trace indexes and how it stays current | [How it works](concepts.md) |
 | Set up Claude Code, Cursor, Codex, VS Code, and others | [Connecting agents](agents.md) |
-| Know what each of the 35 tools does and returns | [Tool reference](tools.md) |
+| Know what each of the 23 core (38 total) tools does and returns | [Tool reference](tools.md) |
 | Look up a command, flag, or exit code | [CLI reference](cli.md) |
 | Stop code from breaking my architecture | [Architectural rules](rules.md) |
 | Record why we made a decision | [Decision records](decisions.md) |
@@ -41,7 +41,11 @@ New here? Read [Getting started](USAGE.md). It takes about ten minutes.
 | [Active guardrails](guardrails.md) | Pre-edit gate, duplicate/rename checks, and drift detection |
 | [Infrastructure awareness](infra.md) | Dockerfile, K8s, Terraform, CI/CD, and OpenAPI/GraphQL graph |
 | [Risk & coverage signals](risk.md) | Heuristic test coverage, churn, risk scoring, and branch diff |
-| [Benchmarking](benchmarking.md) | `trace bench` and `scripts/bench_discovery.sh --new-signals` |
+| [Benchmarking](benchmarking.md) | `trace bench`, real-repo suites, and `scripts/bench_discovery.sh` |
+| [SCIP ingestion](scip.md) | Compiler-verified edges, maturity matrix, and per-language live guides |
+| [CI/CD gate](ci-gate.md) | Reusable GitHub Actions workflow, inline annotations, and GitLab CI |
+| [Agent token validation](agent-token-validation.md) | Minimal real-agent token validation loop harness |
+| [Validation status](validation-status.md) | Honest ledger of verified vs. pending live validations |
 
 ## Copy-paste examples
 

@@ -10,6 +10,10 @@ dist/
 # Cloned real-repo benchmark fixtures (tasks are committed under benchmarks/)
 benchmarks/repos/
 
+# Python bytecode
+__pycache__/
+*.pyc
+
 # Database files
 *.db
 

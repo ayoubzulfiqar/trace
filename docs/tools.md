@@ -1,6 +1,6 @@
 # Tool reference
 
-The 35 tools trace exposes over MCP (plus 6 built-in MCP resources and prompts): what each one is for, what you pass it, and what comes back. Your agent calls these; you rarely do.
+The 38 tools trace defines over MCP (23 core tools registered by default; 15 gated behind feature flags in `.trace/config.toml`; plus 6 built-in MCP resources and prompts): what each one is for, what you pass it, and what comes back. Your agent calls these; you rarely do.
 
 [Documentation index](README.md) · [Getting started](USAGE.md) · [How it works](concepts.md) · [CLI reference](cli.md)
 

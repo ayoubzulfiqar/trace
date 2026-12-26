@@ -4,12 +4,30 @@ All notable changes to trace are documented here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
+## [3.1.0] — 2026-12-26
+
+### Added
+
+- **Real-repo benchmark (`benchmarks/`):** Extended `trace bench --fixture <repo> --tasks <path> --json` (and merged persisted SCIP edges when `[scip] enabled = true`). Added 20-task suites for `spf13/cobra` (Go), `pallets/flask` (Python), and `colinhacks/zod` (TypeScript, audited at `43ef188` with live `scip-typescript` results).
+- **Tool surface consolidation:** Gated optional MCP tools in `tools/list` behind `.trace/config.toml` flags (`23` core tools when all flags are off; `38` total when all flags are enabled). Added gating table to `docs/tools.md`.
+- **SCIP expansion & status gate:** Enabled Java, Go, Rust, C#, and Kotlin alongside TypeScript and Python in `src/scip_ingest.rs` with `ScipMaturity` labels, `trace scip status [--strict]` exit-code gating, per-language live-validation guides under `docs/scip/`, and overload-disambiguation fixture tests.
+- **Shared team graph hardening:** Bundled read-only `topology.sqlite` snapshots in `trace publish`, enabled connected-mode topology queries without re-indexing, added `[shared_graph] role = "engineer" | "reviewer" | "security"` ranking views, and added a GitHub Actions publish recipe in `docs/shared-graph.md`.
+- **Team decision memory:** Added `adr::find_decisions_for_symbol`, attached linked ADR metadata on `get_task_context` entries when ADRs exist, added `adr_status` + superseded/high-churn recommendations in `assess_change_risk`, and registered MCP tool `find_decisions_for_symbol`.
+- **CI/CD gate & PR bot:** Added `--format github-actions` inline annotations and `--max-blast-radius` to `trace check`, reusable workflow `.github/workflows/trace-check-reusable.yml`, `docs/examples/gitlab-ci.yml`, `docs/ci-gate.md`, and Python PR bot `scripts/pr_bot/pr_bot.py`.
+- **Real test-coverage awareness (schema v6):** Added idempotent `symbol_line_coverage` table, `trace coverage import <path>` (`lcov.info`, pytest-cov `coverage.json`, Cobertura `coverage.xml`), `coverage: Option<f64>` in `RiskSummary`, and flag-gated `get_uncovered_callers(symbol)`.
+- **Pilot data-flow edges:** Added `src/dataflow.rs` for `.sql` / `schema.prisma` schemas and Python FastAPI/SQLAlchemy (`writes_to`, `reads_from`, `flows_to`), flag-gated `get_column_impact(column)`, and column write fan-out recommendations in `assess_change_risk`.
+- **VS Code preview extension:** Added `editors/vscode/` (status bar, hover callers/callees, Find Callers/Callees commands over `trace serve`).
+- **Validation gates & daemon stale-binary detection:** Added `benchmarks/agent_loop/validate_tokens.py` (`--dry-run`), `[features] neural-embeddings` gate and `[retrieval] embeddings_backend`, `docs/validation-status.md`, and 60-second daemon binary SHA mismatch warnings persisted to `trace://guardrails/status`.
+- **Budget-boundary slack inclusion:** Added `BUDGET_SLACK_TOKENS = 50` swap rule in `fill_budget_with_slack` (evicting only strictly lower-scored already-included entries).
+
 ### Fixed
 
 - **Real-repo ranking Bug A (synthetic node deduplication):** Added `synthetic_kind` marker on `Symbol` and `detect_synthetic_kind()` for `<module>`, `<anonymous>`, `<lambda>`, and `<comprehension>`; excluded synthetic nodes from `find_symbol` by default (opt-in `include_synthetic: bool`), excluded them from `get_task_context` candidate seeding, and collapsed importer/file-only matches into a single low-priority file entry.
 - **Real-repo ranking Bug B (`source_class` weighting/filtering):** Added `SourceClass` (`source`, `test`, `bench`, `example`, `docs`) and `classify_source_class()` on `FileFacts`; excluded non-source files from `get_task_context` by default unless the task mentions test/benchmark/example/docs, names a non-source file path, or sets `[retrieval] include_non_source = true`; applied `0.5×` damping to BM25 and graph scores for non-source files.
 - **Real-repo ranking Bug C (generic-word damping):** Added ~35 built-in programming verb/noun stopwords (`CODE_STOPWORDS`) extensible via `[retrieval] extra_stopwords`; damped stopword weight by `0.3×` in BM25 and `local-subword-v1` embeddings; capped lexical/fallback `get_task_context` entries with no distinctive-token match at score `0.30`.
-- **Real-repo benchmark impact:** `spf13/cobra` 42/45 (93.3%) → **44/45 (97.8%)**; `pallets/flask` 25/38 (65.8%) → **34/38 (89.5%)**; `colinhacks/zod` 17/35 (48.6%) → **24/35 (68.6%)** while shrinking MCP payloads by 11–34% across all three repos.
+- **SCIP TypeScript extraction:** Attributed edges to the innermost `enclosing_range` symbol and filtered object-literal property definitions (`checks0:`, `Kind::Property`/`Field`/`Variable`) from enclosing callers (`0` leaks across `90,163` Zod SCIP edges).
+- **Zod ground truth & `trace bench` SCIP parity:** Audited `benchmarks/zod/tasks.json` at `43ef188` (`35 → 33` symbols) and fixed `trace bench` to merge persisted `scip_edges` identically to MCP.
+- **Real-repo benchmark impact:** `spf13/cobra` 42/45 (93.3%) → **44/45 (97.8%)**; `pallets/flask` 25/38 (65.8%) → **34/38 (89.5%)**; `colinhacks/zod` 17/35 (48.6%) → **25/33 (75.8%)** Tree-sitter / **27/33 (81.8%)** SCIP.
 
 ## [3.0.1] — 2026-12-25
 

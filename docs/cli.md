@@ -23,7 +23,10 @@ Every `trace` command, what it prints, and what it exits with.
 | Command | Purpose |
 |---|---|
 | `trace scan` | Index the project and print statistics |
-| `trace check` | Enforce architectural rules (`--cycles`, `--vouch`, `--strict`); non-zero exit on violations |
+| `trace check` | Enforce architectural rules (`--cycles`, `--vouch`, `--strict`, `--max-blast-radius`, `--format github-actions`); non-zero exit on violations |
+| `trace bench` | Run discovery benchmark (`--fixture <repo>`, `--tasks <path>`, `--json`) |
+| `trace coverage import` | Import real line coverage (`lcov.info`, pytest-cov `coverage.json`, Cobertura `coverage.xml`) |
+| `trace scip status` | Show installed SCIP indexers, maturity, and stored edge counts (`--strict`, `--json`) |
 | `trace status` | Show project, index, rules, decisions, history, checkpoint and daemon state |
 | `trace init` | Initialize trace (scan, starter `.architectural-rules.json`, `AGENTS.md` workflow rules) |
 | `trace doctor` | Diagnose root, index cache, rules, checkpoint health, git and daemon state |
@@ -90,6 +93,8 @@ Checks files against the project's [architectural rules](rules.md). This is the 
 | `--root <ROOT>` | Project root (rules are loaded from here) |
 | `--strict` | Fail on warnings as well as errors |
 | `--cycles` | Also check for circular module imports |
+| `--max-blast-radius <N>` | Fail if any symbol in checked files exceeds transitive blast radius `N` |
+| `--format <FMT>` | Output format: `text`, `json`, or `github-actions` |
 | `--vouch` | Stamp `vouch_status` (`vouched`/`failed`) on the active checkpoint |
 | `--json` | Machine-readable output |
 
