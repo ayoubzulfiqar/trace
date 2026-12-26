@@ -21,6 +21,9 @@ pub struct GuardrailStatus {
     pub violations: Vec<Violation>,
     pub file: String,
     pub timestamp: i64,
+    /// Non-fatal operational warnings (e.g. daemon stale-binary mismatch).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl Default for GuardrailStatus {
@@ -30,6 +33,7 @@ impl Default for GuardrailStatus {
             violations: Vec::new(),
             file: String::new(),
             timestamp: 0,
+            warnings: Vec::new(),
         }
     }
 }
@@ -60,6 +64,7 @@ pub fn evaluate_edit(
         violations: res.violations,
         file: resolved.rel.clone(),
         timestamp: now_ms(),
+        warnings: load_status(root).warnings,
     };
     if let Some(parent) = root.join(GUARDRAIL_STATUS_REL).parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -75,6 +80,25 @@ pub fn evaluate_edit(
         );
     }
     Ok(status)
+}
+
+/// Persist a non-fatal warning message into `trace://guardrails/status` without
+/// clearing existing architectural violations.
+pub fn record_warning(root: &Path, message: &str) {
+    let mut status = load_status(root);
+    if !status.warnings.iter().any(|w| w == message) {
+        status.warnings.push(message.to_string());
+    }
+    if status.verdict == "allow" {
+        status.verdict = "warn".to_string();
+    }
+    status.timestamp = now_ms();
+    if let Some(parent) = root.join(GUARDRAIL_STATUS_REL).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(body) = serde_json::to_string_pretty(&status) {
+        let _ = std::fs::write(root.join(GUARDRAIL_STATUS_REL), body);
+    }
 }
 
 /// Read the latest persisted guardrail status for `trace://guardrails/status`.

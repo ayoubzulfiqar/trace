@@ -79,6 +79,43 @@ fn short_socket_dir() -> PathBuf {
     }
 }
 
+/// Extract the short git SHA inside parentheses from `trace <semver> (<sha>)`.
+pub fn parse_sha_from_version(version_output: &str) -> Option<String> {
+    let start = version_output.rfind('(')? + 1;
+    let end = version_output[start..].find(')')? + start;
+    let sha = version_output[start..end].trim();
+    (!sha.is_empty()).then(|| sha.to_string())
+}
+
+/// Compare the SHA the daemon started with against the SHA of `binary_path` on disk.
+///
+/// On mismatch, logs a warning to stderr and persists it to `trace://guardrails/status`
+/// without exiting automatically.
+pub fn check_binary_sha_mismatch(
+    root: &Path,
+    startup_sha: &str,
+    binary_path: &Path,
+) -> Option<String> {
+    let output = std::process::Command::new(binary_path)
+        .arg("--version")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let on_disk_sha = parse_sha_from_version(&stdout)?;
+    if on_disk_sha == startup_sha {
+        return None;
+    }
+    let msg = format!(
+        "Daemon started with {startup_sha}, on-disk is {on_disk_sha}. Restart trace to pick up new tools."
+    );
+    eprintln!("trace warning: {msg}");
+    crate::guardrails::record_warning(root, &msg);
+    Some(msg)
+}
+
 /// Paths for `root`'s daemon. The socket name embeds the binary version so an
 /// upgraded shim never talks to a daemon from an older release.
 pub fn paths_for_root(root: &Path) -> DaemonPaths {
@@ -399,6 +436,21 @@ mod unix {
                     }
                 });
         }
+        // Periodically detect on-disk binary upgrades without exiting automatically.
+        if let Ok(exe) = std::env::current_exe() {
+            let sha_server = Arc::clone(&server);
+            let _ = std::thread::Builder::new()
+                .name("trace-sha-check".into())
+                .spawn(move || loop {
+                    std::thread::sleep(Duration::from_secs(60));
+                    let _ = check_binary_sha_mismatch(
+                        sha_server.root(),
+                        env!("TRACE_GIT_SHA"),
+                        &exe,
+                    );
+                });
+        }
+
         let last_activity = Arc::new(Mutex::new(Instant::now()));
         if let Some(timeout) = idle_timeout.filter(|t| !t.is_zero()) {
             let active = Arc::clone(&active);
