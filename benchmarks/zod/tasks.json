@@ -1,0 +1,162 @@
+[
+  {
+    "label": "rename cleanRegex",
+    "task_description": "Rename cleanRegex to stripRegexAnchors in packages/zod/src/v4/core/util.ts",
+    "expected_symbols": ["cleanRegex", "handleUnionResults", "handleOptionalResult"],
+    "target_symbol": "cleanRegex",
+    "target_file": "packages/zod/src/v4/core/util.ts",
+    "category": "rename"
+  },
+  {
+    "label": "rename escapeRegex",
+    "task_description": "Rename escapeRegex to escapeRegExp in packages/zod/src/v4/core/util.ts",
+    "expected_symbols": ["escapeRegex", "mac", "handleSetResult"],
+    "target_symbol": "escapeRegex",
+    "target_file": "packages/zod/src/v4/core/util.ts",
+    "category": "rename"
+  },
+  {
+    "label": "rename slugify",
+    "task_description": "Rename slugify to toSlug in packages/zod/src/v4/core/util.ts",
+    "expected_symbols": ["slugify"],
+    "target_symbol": "slugify",
+    "target_file": "packages/zod/src/v4/core/util.ts",
+    "category": "rename"
+  },
+  {
+    "label": "rename makeIssue",
+    "task_description": "Rename makeIssue to createIssue in packages/zod/src/v3/helpers/parseUtil.ts",
+    "expected_symbols": ["makeIssue", "addIssueToContext"],
+    "target_symbol": "makeIssue",
+    "target_file": "packages/zod/src/v3/helpers/parseUtil.ts",
+    "category": "rename"
+  },
+  {
+    "label": "add field to ZodError",
+    "task_description": "Add traceId field to ZodError interface in packages/zod/src/v4/classic/errors.ts",
+    "expected_symbols": ["ZodError"],
+    "target_symbol": "ZodError",
+    "target_file": "packages/zod/src/v4/classic/errors.ts",
+    "category": "add_field"
+  },
+  {
+    "label": "add field to finalizeIssue",
+    "task_description": "Add source field to finalizeIssue in packages/zod/src/v4/core/util.ts",
+    "expected_symbols": ["finalizeIssue", "finalizeIssues"],
+    "target_symbol": "finalizeIssue",
+    "target_file": "packages/zod/src/v4/core/util.ts",
+    "category": "add_field"
+  },
+  {
+    "label": "add field to deserialize",
+    "task_description": "Add version field to deserialize options in packages/zod/src/v4/classic/deserialize.ts",
+    "expected_symbols": ["deserialize"],
+    "target_symbol": "deserialize",
+    "target_file": "packages/zod/src/v4/classic/deserialize.ts",
+    "category": "add_field"
+  },
+  {
+    "label": "add field to fromJSONSchema",
+    "task_description": "Add strictMode option to fromJSONSchema in packages/zod/src/v4/classic/from-json-schema.ts",
+    "expected_symbols": ["fromJSONSchema"],
+    "target_symbol": "fromJSONSchema",
+    "target_file": "packages/zod/src/v4/classic/from-json-schema.ts",
+    "category": "add_field"
+  },
+  {
+    "label": "fix isAborted check",
+    "task_description": "Fix isAborted status check in packages/zod/src/v3/helpers/parseUtil.ts",
+    "expected_symbols": ["isAborted", "mergeValues"],
+    "target_symbol": "isAborted",
+    "target_file": "packages/zod/src/v3/helpers/parseUtil.ts",
+    "category": "bug_fix"
+  },
+  {
+    "label": "fix isAsync check",
+    "task_description": "Fix isAsync detection in packages/zod/src/v3/helpers/parseUtil.ts",
+    "expected_symbols": ["isAsync", "processCreateParams"],
+    "target_symbol": "isAsync",
+    "target_file": "packages/zod/src/v3/helpers/parseUtil.ts",
+    "category": "bug_fix"
+  },
+  {
+    "label": "fix mergeShapes keys",
+    "task_description": "Fix mergeShapes prototype key handling in packages/zod/src/v3/helpers/util.ts",
+    "expected_symbols": ["mergeShapes", "deepPartialify"],
+    "target_symbol": "mergeShapes",
+    "target_file": "packages/zod/src/v3/helpers/util.ts",
+    "category": "bug_fix"
+  },
+  {
+    "label": "fix getParsedType null",
+    "task_description": "Fix getParsedType handling for typed arrays in packages/zod/src/v3/helpers/util.ts",
+    "expected_symbols": ["getParsedType", "mergeValues"],
+    "target_symbol": "getParsedType",
+    "target_file": "packages/zod/src/v3/helpers/util.ts",
+    "category": "bug_fix"
+  },
+  {
+    "label": "refactor addIssueToContext",
+    "task_description": "Refactor addIssueToContext in packages/zod/src/v3/helpers/parseUtil.ts",
+    "expected_symbols": ["addIssueToContext", "handleResults", "mergeValues"],
+    "target_symbol": "addIssueToContext",
+    "target_file": "packages/zod/src/v3/helpers/parseUtil.ts",
+    "category": "refactor"
+  },
+  {
+    "label": "refactor getErrorMap",
+    "task_description": "Refactor getErrorMap fallback in packages/zod/src/v3/errors.ts",
+    "expected_symbols": ["getErrorMap", "addIssueToContext"],
+    "target_symbol": "getErrorMap",
+    "target_file": "packages/zod/src/v3/errors.ts",
+    "category": "refactor"
+  },
+  {
+    "label": "refactor deepPartial",
+    "task_description": "Refactor deepPartial recursion in packages/zod/src/v4/classic/deep-partial.ts",
+    "expected_symbols": ["deepPartial"],
+    "target_symbol": "deepPartial",
+    "target_file": "packages/zod/src/v4/classic/deep-partial.ts",
+    "category": "refactor"
+  },
+  {
+    "label": "refactor defineLazy",
+    "task_description": "Refactor defineLazy memoization in packages/zod/src/v4/core/util.ts",
+    "expected_symbols": ["defineLazy"],
+    "target_symbol": "defineLazy",
+    "target_file": "packages/zod/src/v4/core/util.ts",
+    "category": "refactor"
+  },
+  {
+    "label": "add safeParseAsync option",
+    "task_description": "Add abortEarly option to safeParseAsync in packages/zod/src/v4/classic/parse.ts",
+    "expected_symbols": ["safeParseAsync", "validateFallback"],
+    "target_symbol": "safeParseAsync",
+    "target_file": "packages/zod/src/v4/classic/parse.ts",
+    "category": "add_endpoint"
+  },
+  {
+    "label": "add encode validator hook",
+    "task_description": "Add strict option to encode helper in packages/zod/src/v4/classic/parse.ts",
+    "expected_symbols": ["encode", "encodeValue"],
+    "target_symbol": "encode",
+    "target_file": "packages/zod/src/v4/classic/parse.ts",
+    "category": "add_endpoint"
+  },
+  {
+    "label": "add datetime offset flag",
+    "task_description": "Add local option to datetime validator in packages/zod/src/v4/classic/iso.ts",
+    "expected_symbols": ["datetime"],
+    "target_symbol": "datetime",
+    "target_file": "packages/zod/src/v4/classic/iso.ts",
+    "category": "add_endpoint"
+  },
+  {
+    "label": "add duration format helper",
+    "task_description": "Add min/max support to duration validator in packages/zod/src/v4/classic/iso.ts",
+    "expected_symbols": ["duration"],
+    "target_symbol": "duration",
+    "target_file": "packages/zod/src/v4/classic/iso.ts",
+    "category": "add_endpoint"
+  }
+]

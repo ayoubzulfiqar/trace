@@ -1,0 +1,162 @@
+[
+  {
+    "label": "rename GetActiveHelpConfig",
+    "task_description": "Rename GetActiveHelpConfig to ActiveHelpConfig in active_help.go",
+    "expected_symbols": ["GetActiveHelpConfig", "initCompleteCmd"],
+    "target_symbol": "GetActiveHelpConfig",
+    "target_file": "active_help.go",
+    "category": "rename"
+  },
+  {
+    "label": "rename CheckErr",
+    "task_description": "Rename CheckErr to ExitOnError in cobra.go",
+    "expected_symbols": ["CheckErr", "WriteStringAndCheck", "UsageString"],
+    "target_symbol": "CheckErr",
+    "target_file": "cobra.go",
+    "category": "rename"
+  },
+  {
+    "label": "rename ExactArgs",
+    "task_description": "Rename ExactArgs to RequireExactArgs in args.go",
+    "expected_symbols": ["ExactArgs", "MatchAll", "ExactValidArgs"],
+    "target_symbol": "ExactArgs",
+    "target_file": "args.go",
+    "category": "rename"
+  },
+  {
+    "label": "rename GenBashCompletion",
+    "task_description": "Rename GenBashCompletion to GenerateBashCompletion in bash_completions.go",
+    "expected_symbols": ["GenBashCompletion", "GenBashCompletionFile"],
+    "target_symbol": "GenBashCompletion",
+    "target_file": "bash_completions.go",
+    "category": "rename"
+  },
+  {
+    "label": "add field to Command",
+    "task_description": "Add Timeout field to Command struct in command.go",
+    "expected_symbols": ["Command"],
+    "target_symbol": "Command",
+    "target_file": "command.go",
+    "category": "add_field"
+  },
+  {
+    "label": "add field to Group",
+    "task_description": "Add Hidden field to Group struct in command.go",
+    "expected_symbols": ["Group"],
+    "target_symbol": "Group",
+    "target_file": "command.go",
+    "category": "add_field"
+  },
+  {
+    "label": "add field to CompletionOptions",
+    "task_description": "Add DisableActiveHelp field to CompletionOptions struct in completions.go",
+    "expected_symbols": ["CompletionOptions"],
+    "target_symbol": "CompletionOptions",
+    "target_file": "completions.go",
+    "category": "add_field"
+  },
+  {
+    "label": "add field to AppendActiveHelp",
+    "task_description": "Add priority parameter to AppendActiveHelp in active_help.go",
+    "expected_symbols": ["AppendActiveHelp"],
+    "target_symbol": "AppendActiveHelp",
+    "target_file": "active_help.go",
+    "category": "add_field"
+  },
+  {
+    "label": "fix ValidateArgs nil check",
+    "task_description": "Fix ValidateArgs handling when Args is nil in command.go",
+    "expected_symbols": ["ValidateArgs", "execute"],
+    "target_symbol": "ValidateArgs",
+    "target_file": "command.go",
+    "category": "bug_fix"
+  },
+  {
+    "label": "fix ValidateFlagGroups ordering",
+    "task_description": "Fix ValidateFlagGroups mutual exclusion error in flag_groups.go",
+    "expected_symbols": ["ValidateFlagGroups", "execute"],
+    "target_symbol": "ValidateFlagGroups",
+    "target_file": "flag_groups.go",
+    "category": "bug_fix"
+  },
+  {
+    "label": "fix ValidateRequiredFlags lookup",
+    "task_description": "Fix ValidateRequiredFlags inherited flag check in command.go",
+    "expected_symbols": ["ValidateRequiredFlags", "execute"],
+    "target_symbol": "ValidateRequiredFlags",
+    "target_file": "command.go",
+    "category": "bug_fix"
+  },
+  {
+    "label": "fix Traverse unknown flag",
+    "task_description": "Fix Traverse subcommand resolution in command.go",
+    "expected_symbols": ["Traverse", "ExecuteC", "getCompletions"],
+    "target_symbol": "Traverse",
+    "target_file": "command.go",
+    "category": "bug_fix"
+  },
+  {
+    "label": "refactor ExecuteC",
+    "task_description": "Refactor ExecuteC error handling in command.go",
+    "expected_symbols": ["ExecuteC", "Execute", "ExecuteContextC"],
+    "target_symbol": "ExecuteC",
+    "target_file": "command.go",
+    "category": "refactor"
+  },
+  {
+    "label": "refactor InheritedFlags",
+    "task_description": "Refactor InheritedFlags traversal in command.go",
+    "expected_symbols": ["InheritedFlags", "HasInheritedFlags", "writeFlags"],
+    "target_symbol": "InheritedFlags",
+    "target_file": "command.go",
+    "category": "refactor"
+  },
+  {
+    "label": "refactor LocalFlags",
+    "task_description": "Refactor LocalFlags merging in command.go",
+    "expected_symbols": ["LocalFlags", "InheritedFlags", "NonInheritedFlags"],
+    "target_symbol": "LocalFlags",
+    "target_file": "command.go",
+    "category": "refactor"
+  },
+  {
+    "label": "refactor NonInheritedFlags",
+    "task_description": "Refactor NonInheritedFlags caching in command.go",
+    "expected_symbols": ["NonInheritedFlags", "writeFlags", "getCompletions"],
+    "target_symbol": "NonInheritedFlags",
+    "target_file": "command.go",
+    "category": "refactor"
+  },
+  {
+    "label": "add InitDefaultHelpCmd flag",
+    "task_description": "Add JSON flag support in InitDefaultHelpCmd in command.go",
+    "expected_symbols": ["InitDefaultHelpCmd", "ExecuteC"],
+    "target_symbol": "InitDefaultHelpCmd",
+    "target_file": "command.go",
+    "category": "add_endpoint"
+  },
+  {
+    "label": "add InitDefaultCompletionCmd shell",
+    "task_description": "Add nushell subcommand in InitDefaultCompletionCmd in completions.go",
+    "expected_symbols": ["InitDefaultCompletionCmd", "ExecuteC"],
+    "target_symbol": "InitDefaultCompletionCmd",
+    "target_file": "completions.go",
+    "category": "add_endpoint"
+  },
+  {
+    "label": "add GenBashCompletionV2 option",
+    "task_description": "Add description flag handling in GenBashCompletionV2 in bash_completionsV2.go",
+    "expected_symbols": ["GenBashCompletionV2", "GenBashCompletionFileV2", "InitDefaultCompletionCmd"],
+    "target_symbol": "GenBashCompletionV2",
+    "target_file": "bash_completionsV2.go",
+    "category": "add_endpoint"
+  },
+  {
+    "label": "add Find subcommand alias",
+    "task_description": "Add alias lookup in Find method in command.go",
+    "expected_symbols": ["Find", "ExecuteC", "InitDefaultHelpCmd"],
+    "target_symbol": "Find",
+    "target_file": "command.go",
+    "category": "add_endpoint"
+  }
+]

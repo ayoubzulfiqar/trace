@@ -286,15 +286,21 @@ pub struct BenchTask {
     pub expected_symbols: Vec<String>,
     pub target_symbol: Option<String>,
     pub target_file: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchRow {
     pub task: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
     pub recall_hits: usize,
     pub recall_total: usize,
     pub mcp_ctx_tokens: usize,
     pub mcp_ind_tokens: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missed_symbols: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -306,6 +312,7 @@ pub struct BenchReport {
     pub recall_pct: f64,
     pub mcp_ctx_tokens: usize,
     pub mcp_ind_tokens: usize,
+    pub payload_reduction_pct: f64,
     pub max_mcp_ctx_tokens: usize,
     pub rows: Vec<BenchRow>,
 }
@@ -339,6 +346,7 @@ fn default_bench_fixture(dir: &Path) -> Vec<BenchTask> {
             expected_symbols: vec!["verify_token".into(), "require_auth".into()],
             target_symbol: Some("verify_token".into()),
             target_file: Some("packages/auth/src/tokens.rs".into()),
+            category: Some("rename".into()),
         },
         BenchTask {
             label: "add field to TokenClaims".into(),
@@ -346,6 +354,7 @@ fn default_bench_fixture(dir: &Path) -> Vec<BenchTask> {
             expected_symbols: vec!["TokenClaims".into(), "parse_claims".into(), "check_expiry".into()],
             target_symbol: Some("TokenClaims".into()),
             target_file: Some("packages/auth/src/tokens.rs".into()),
+            category: Some("add_field".into()),
         },
         BenchTask {
             label: "fix refund_charge".into(),
@@ -353,6 +362,7 @@ fn default_bench_fixture(dir: &Path) -> Vec<BenchTask> {
             expected_symbols: vec!["refund_charge".into(), "cancel_order".into()],
             target_symbol: Some("refund_charge".into()),
             target_file: Some("packages/billing/src/ledger.rs".into()),
+            category: Some("bug_fix".into()),
         },
         BenchTask {
             label: "refactor create_order".into(),
@@ -360,6 +370,7 @@ fn default_bench_fixture(dir: &Path) -> Vec<BenchTask> {
             expected_symbols: vec!["create_order".into(), "require_auth".into(), "charge_card".into()],
             target_symbol: Some("create_order".into()),
             target_file: Some("packages/orders/src/service.rs".into()),
+            category: Some("refactor".into()),
         },
         BenchTask {
             label: "add field to ChargeRequest".into(),
@@ -367,6 +378,7 @@ fn default_bench_fixture(dir: &Path) -> Vec<BenchTask> {
             expected_symbols: vec!["ChargeRequest".into(), "charge_card".into(), "create_order".into()],
             target_symbol: Some("ChargeRequest".into()),
             target_file: Some("packages/billing/src/ledger.rs".into()),
+            category: Some("add_field".into()),
         },
     ]
 }
@@ -398,14 +410,34 @@ impl Drop for TempFixtureDir {
 /// Run the built-in discovery benchmark on either a user-supplied fixture (with
 /// `.trace/bench_tasks.json`) or a built-in temporary multi-package fixture.
 pub fn run_bench(fixture: Option<&Path>) -> Result<BenchReport, String> {
+    run_bench_with_tasks(fixture, None)
+}
+
+/// Run the discovery benchmark using an explicit tasks JSON file when provided.
+pub fn run_bench_with_tasks(
+    fixture: Option<&Path>,
+    tasks_override: Option<&Path>,
+) -> Result<BenchReport, String> {
     let temp_holder;
     let (root, tasks, label) = if let Some(path) = fixture {
-        let tasks_path = path.join(".trace/bench_tasks.json");
+        let tasks_path = tasks_override
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| path.join(".trace/bench_tasks.json"));
         let raw = std::fs::read_to_string(&tasks_path)
             .map_err(|e| format!("failed to read {}: {e}", tasks_path.display()))?;
         let tasks: Vec<BenchTask> = serde_json::from_str(&raw)
             .map_err(|e| format!("invalid {}: {e}", tasks_path.display()))?;
         (path.to_path_buf(), tasks, path.display().to_string())
+    } else if let Some(tasks_path) = tasks_override {
+        let raw = std::fs::read_to_string(tasks_path)
+            .map_err(|e| format!("failed to read {}: {e}", tasks_path.display()))?;
+        let tasks: Vec<BenchTask> = serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid {}: {e}", tasks_path.display()))?;
+        (
+            std::env::current_dir().map_err(|e| format!("failed to get cwd: {e}"))?,
+            tasks,
+            tasks_path.display().to_string(),
+        )
     } else {
         temp_holder = TempFixtureDir::new()?;
         let tasks = default_bench_fixture(temp_holder.path());
@@ -433,23 +465,45 @@ pub fn run_bench(fixture: Option<&Path>) -> Result<BenchReport, String> {
             .iter()
             .map(|e| e.symbol.rsplit([':', '.']).next().unwrap_or(&e.symbol).to_string())
             .collect();
-        let hits = task
-            .expected_symbols
-            .iter()
-            .filter(|s| returned.contains(s.as_str()))
-            .count();
-
-        let mut ind_chars = 0usize;
-        if let Some(sym) = &task.target_symbol {
-            ind_chars += serde_json::to_string(&graph.find_callers(sym)).unwrap_or_default().len();
-            ind_chars += serde_json::to_string(&graph.find_impact(sym, 3)).unwrap_or_default().len();
-        }
-        if let Some(file) = &task.target_file {
-            if let Some(idx) = graph.file(file) {
-                ind_chars += serde_json::to_string(&idx.facts.symbols).unwrap_or_default().len();
+        let mut missed_symbols = Vec::new();
+        let mut hits = 0usize;
+        for s in &task.expected_symbols {
+            let short = s.rsplit([':', '.']).next().unwrap_or(s.as_str());
+            if returned.contains(short) || ctx.entries.iter().any(|e| e.symbol == *s) {
+                hits += 1;
+            } else {
+                missed_symbols.push(s.clone());
             }
         }
-        let ind_tokens = ind_chars.div_ceil(4);
+
+        // Individual 6-tool baseline matching scripts/bench_discovery.sh:
+        // find_symbol, find_callers, find_callees, find_importers, find_impact, get_symbol_outline.
+        let mut ind_tokens = 0usize;
+        if let Some(sym) = &task.target_symbol {
+            let q = crate::structural::SymbolQuery {
+                text: sym,
+                kind: None,
+                exported_only: false,
+                path_prefix: None,
+                limit: 20,
+            };
+            let syms: Vec<_> = graph.find_symbols(&q).into_iter().map(|(s, _)| s).collect();
+            ind_tokens += estimate_tokens(&serde_json::to_string(&syms).unwrap_or_default());
+            ind_tokens += estimate_tokens(&serde_json::to_string(&graph.find_callers(sym)).unwrap_or_default());
+            ind_tokens += estimate_tokens(&serde_json::to_string(&graph.find_callees(sym, None)).unwrap_or_default());
+            ind_tokens += estimate_tokens(&serde_json::to_string(&graph.find_impact(sym, 3)).unwrap_or_default());
+        }
+        if let Some(file) = &task.target_file {
+            let importers: Vec<_> = graph
+                .find_importers(file)
+                .into_iter()
+                .map(|h| serde_json::json!({ "import": h.import, "resolved": h.resolved }))
+                .collect();
+            ind_tokens += estimate_tokens(&serde_json::to_string(&importers).unwrap_or_default());
+            if let Some(idx) = graph.file(file) {
+                ind_tokens += estimate_tokens(&serde_json::to_string(&idx.facts.symbols).unwrap_or_default());
+            }
+        }
 
         total_hits += hits;
         total_gt += task.expected_symbols.len();
@@ -457,10 +511,12 @@ pub fn run_bench(fixture: Option<&Path>) -> Result<BenchReport, String> {
         total_ind += ind_tokens;
         rows.push(BenchRow {
             task: task.label.clone(),
+            category: task.category.clone(),
             recall_hits: hits,
             recall_total: task.expected_symbols.len(),
             mcp_ctx_tokens: ctx_tokens,
             mcp_ind_tokens: ind_tokens,
+            missed_symbols,
         });
     }
 
@@ -468,6 +524,11 @@ pub fn run_bench(fixture: Option<&Path>) -> Result<BenchReport, String> {
         100.0
     } else {
         ((total_hits as f64 / total_gt as f64) * 1000.0).round() / 10.0
+    };
+    let payload_reduction_pct = if total_ind == 0 {
+        0.0
+    } else {
+        (((total_ind as f64 - total_ctx as f64) / total_ind as f64) * 1000.0).round() / 10.0
     };
 
     Ok(BenchReport {
@@ -478,6 +539,7 @@ pub fn run_bench(fixture: Option<&Path>) -> Result<BenchReport, String> {
         recall_pct,
         mcp_ctx_tokens: total_ctx,
         mcp_ind_tokens: total_ind,
+        payload_reduction_pct,
         max_mcp_ctx_tokens: max_ctx,
         rows,
     })

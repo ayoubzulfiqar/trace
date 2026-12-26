@@ -220,9 +220,12 @@ enum Commands {
     },
     /// Run the built-in discovery benchmark on the default fixture or a custom repo
     Bench {
-        /// Optional path to a repo containing `.trace/bench_tasks.json`
+        /// Optional path to a repo containing `.trace/bench_tasks.json` (or paired with `--tasks`)
         #[arg(long)]
         fixture: Option<PathBuf>,
+        /// Optional explicit path to a tasks JSON file
+        #[arg(long)]
+        tasks: Option<PathBuf>,
         /// Machine-readable output
         #[arg(long)]
         json: bool,
@@ -582,7 +585,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 return usefulness_reset_cmd(resolve_root(root)?, json)
             }
         },
-        Commands::Bench { fixture, json } => return bench_cmd(fixture, json),
+        Commands::Bench {
+            fixture,
+            tasks,
+            json,
+        } => return bench_cmd(fixture, tasks, json),
         Commands::AuditConfig { root, json } => {
             return audit_config_cmd(resolve_root(root)?, json)
         }
@@ -1329,8 +1336,9 @@ fn usefulness_reset_cmd(root: PathBuf, as_json: bool) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn bench_cmd(fixture: Option<PathBuf>, as_json: bool) -> Result<ExitCode> {
-    let report = trace::dx::run_bench(fixture.as_deref()).map_err(anyhow::Error::msg)?;
+fn bench_cmd(fixture: Option<PathBuf>, tasks: Option<PathBuf>, as_json: bool) -> Result<ExitCode> {
+    let report = trace::dx::run_bench_with_tasks(fixture.as_deref(), tasks.as_deref())
+        .map_err(anyhow::Error::msg)?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(ExitCode::SUCCESS);
@@ -1355,12 +1363,13 @@ fn bench_cmd(fixture: Option<PathBuf>, as_json: bool) -> Result<ExitCode> {
     }
     println!("{}", "-".repeat(56));
     println!(
-        "Recall: {}/{} ({:.1}%), MCP tokens: {} -> {} (max {}/call)",
+        "Recall: {}/{} ({:.1}%), MCP tokens: {} -> {} ({:.1}% smaller, max {}/call)",
         report.recall_hits,
         report.recall_total,
         report.recall_pct,
         report.mcp_ind_tokens,
         report.mcp_ctx_tokens,
+        report.payload_reduction_pct,
         report.max_mcp_ctx_tokens
     );
     Ok(ExitCode::SUCCESS)

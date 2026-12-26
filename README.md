@@ -93,6 +93,8 @@ Reproduce locally with `./scripts/bench_discovery.sh` (synthetic **6-package, 16
 
 **Isolated real-agent check (OpenCode v2.6.7 + JSON-RPC tee wrapper):** On all 3/4 tasks where OpenCode reached `trace`, it called `get_task_context` once (`686`, `1,139`, and `672` MCP tokens) and made **`0` follow-up `Read` calls**. Note that OpenCode's own built-in preamble adds ~102k tokens per step, so `76.7% smaller` reflects **simulated discovery-layer tokens** (request + MCP response + `±6`-line snippet reads vs. full-file reads), and `39.4% smaller` is the directly measured MCP payload reduction — not an end-to-end billed-API-token guarantee. Full breakdown: [docs/tools.md#simulation-vs-measured](docs/tools.md#simulation-vs-measured).
 
+**Real-repo benchmark (`benchmarks/`, 20 tasks each across 3 OSS repos):** `spf13/cobra` (Go): **93.3% recall (42/45)**, **74.2% smaller MCP payload**; `pallets/flask` (Python): **65.8% recall (25/38)**, **83.7% smaller**; `colinhacks/zod` (TypeScript): **48.6% recall (17/35)**, **92.2% smaller**. See [docs/benchmarking.md](docs/benchmarking.md) for the exact recall gaps (`<module>` deduplication, test/bench files outranking source, generic words drowning exact identifiers).
+
 > **Database note:** Per-project state remains in `.trace/trace.db` for backward compatibility, while cross-repo topology lives separately in `.trace/topology.sqlite`. See [docs/configuration.md](docs/configuration.md#4-where-trace-stores-data) for backup and reset instructions.
 
 ---

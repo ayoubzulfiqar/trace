@@ -1,0 +1,162 @@
+[
+  {
+    "label": "rename find_best_app",
+    "task_description": "Rename find_best_app to resolve_default_app in src/flask/cli.py",
+    "expected_symbols": ["find_best_app", "locate_app"],
+    "target_symbol": "find_best_app",
+    "target_file": "src/flask/cli.py",
+    "category": "rename"
+  },
+  {
+    "label": "rename find_app_by_string",
+    "task_description": "Rename find_app_by_string to load_app_by_name in src/flask/cli.py",
+    "expected_symbols": ["find_app_by_string", "locate_app"],
+    "target_symbol": "find_app_by_string",
+    "target_file": "src/flask/cli.py",
+    "category": "rename"
+  },
+  {
+    "label": "rename prepare_import",
+    "task_description": "Rename prepare_import to normalize_import_path in src/flask/cli.py",
+    "expected_symbols": ["prepare_import", "load_app"],
+    "target_symbol": "prepare_import",
+    "target_file": "src/flask/cli.py",
+    "category": "rename"
+  },
+  {
+    "label": "rename show_server_banner",
+    "task_description": "Rename show_server_banner to print_startup_banner in src/flask/cli.py",
+    "expected_symbols": ["show_server_banner", "run"],
+    "target_symbol": "show_server_banner",
+    "target_file": "src/flask/cli.py",
+    "category": "rename"
+  },
+  {
+    "label": "add field to ScriptInfo",
+    "task_description": "Add env_prefix field to ScriptInfo in src/flask/cli.py",
+    "expected_symbols": ["ScriptInfo", "make_context"],
+    "target_symbol": "ScriptInfo",
+    "target_file": "src/flask/cli.py",
+    "category": "add_field"
+  },
+  {
+    "label": "add field to AppContext",
+    "task_description": "Add trace_id field to AppContext in src/flask/ctx.py",
+    "expected_symbols": ["AppContext", "app_context"],
+    "target_symbol": "AppContext",
+    "target_file": "src/flask/ctx.py",
+    "category": "add_field"
+  },
+  {
+    "label": "add field to ConfigAttribute",
+    "task_description": "Add default_value field to ConfigAttribute in src/flask/config.py",
+    "expected_symbols": ["ConfigAttribute", "Config"],
+    "target_symbol": "ConfigAttribute",
+    "target_file": "src/flask/config.py",
+    "category": "add_field"
+  },
+  {
+    "label": "add field to CertParamType",
+    "task_description": "Add allow_self_signed field to CertParamType in src/flask/cli.py",
+    "expected_symbols": ["CertParamType"],
+    "target_symbol": "CertParamType",
+    "target_file": "src/flask/cli.py",
+    "category": "add_field"
+  },
+  {
+    "label": "fix load_dotenv precedence",
+    "task_description": "Fix load_dotenv override precedence in src/flask/cli.py",
+    "expected_symbols": ["load_dotenv", "run", "_env_file_callback"],
+    "target_symbol": "load_dotenv",
+    "target_file": "src/flask/cli.py",
+    "category": "bug_fix"
+  },
+  {
+    "label": "fix locate_app fallback",
+    "task_description": "Fix locate_app fallback when module lacks app in src/flask/cli.py",
+    "expected_symbols": ["locate_app", "load_app"],
+    "target_symbol": "locate_app",
+    "target_file": "src/flask/cli.py",
+    "category": "bug_fix"
+  },
+  {
+    "label": "fix send_from_directory traversal",
+    "task_description": "Fix send_from_directory path handling in src/flask/helpers.py",
+    "expected_symbols": ["send_from_directory", "send_static_file"],
+    "target_symbol": "send_from_directory",
+    "target_file": "src/flask/helpers.py",
+    "category": "bug_fix"
+  },
+  {
+    "label": "fix stream_with_context cleanup",
+    "task_description": "Fix stream_with_context generator cleanup in src/flask/helpers.py",
+    "expected_symbols": ["stream_with_context", "generate"],
+    "target_symbol": "stream_with_context",
+    "target_file": "src/flask/helpers.py",
+    "category": "bug_fix"
+  },
+  {
+    "label": "refactor make_response",
+    "task_description": "Refactor make_response header normalization in src/flask/app.py",
+    "expected_symbols": ["make_response", "finalize_request"],
+    "target_symbol": "make_response",
+    "target_file": "src/flask/app.py",
+    "category": "refactor"
+  },
+  {
+    "label": "refactor with_appcontext",
+    "task_description": "Refactor with_appcontext decorator in src/flask/cli.py",
+    "expected_symbols": ["with_appcontext", "decorator"],
+    "target_symbol": "with_appcontext",
+    "target_file": "src/flask/cli.py",
+    "category": "refactor"
+  },
+  {
+    "label": "refactor FlaskGroup",
+    "task_description": "Refactor FlaskGroup command loading in src/flask/cli.py",
+    "expected_symbols": ["FlaskGroup", "routes_command"],
+    "target_symbol": "FlaskGroup",
+    "target_file": "src/flask/cli.py",
+    "category": "refactor"
+  },
+  {
+    "label": "refactor SeparatedPathType",
+    "task_description": "Refactor SeparatedPathType parsing in src/flask/cli.py",
+    "expected_symbols": ["SeparatedPathType"],
+    "target_symbol": "SeparatedPathType",
+    "target_file": "src/flask/cli.py",
+    "category": "refactor"
+  },
+  {
+    "label": "add routes_command json flag",
+    "task_description": "Add JSON output option to routes_command CLI endpoint in src/flask/cli.py",
+    "expected_symbols": ["routes_command", "FlaskGroup"],
+    "target_symbol": "routes_command",
+    "target_file": "src/flask/cli.py",
+    "category": "add_endpoint"
+  },
+  {
+    "label": "add run_command reload option",
+    "task_description": "Add reload exclude option to run_command CLI endpoint in src/flask/cli.py",
+    "expected_symbols": ["run_command", "show_server_banner"],
+    "target_symbol": "run_command",
+    "target_file": "src/flask/cli.py",
+    "category": "add_endpoint"
+  },
+  {
+    "label": "add shell_command startup hook",
+    "task_description": "Add startup banner hook to shell_command CLI endpoint in src/flask/cli.py",
+    "expected_symbols": ["shell_command", "with_appcontext"],
+    "target_symbol": "shell_command",
+    "target_file": "src/flask/cli.py",
+    "category": "add_endpoint"
+  },
+  {
+    "label": "add Blueprint health route helper",
+    "task_description": "Add health check route helper on Blueprint in src/flask/blueprints.py",
+    "expected_symbols": ["Blueprint"],
+    "target_symbol": "Blueprint",
+    "target_file": "src/flask/blueprints.py",
+    "category": "add_endpoint"
+  }
+]

@@ -7,6 +7,9 @@ dist/
 # Runtime state (created by `trace scan` / `trace serve`)
 .trace/
 
+# Cloned real-repo benchmark fixtures (tasks are committed under benchmarks/)
+benchmarks/repos/
+
 # Database files
 *.db
 
