@@ -1341,24 +1341,32 @@ fn topology_scan(root: PathBuf, as_json: bool) -> Result<ExitCode> {
 
 fn scip_status_cmd(root: PathBuf, as_json: bool) -> Result<ExitCode> {
     let rows = trace::scip_ingest::scip_status(&root);
+    let unverified = trace::scip_ingest::unverified_stable_languages(&rows);
     if as_json {
         println!("{}", serde_json::to_string_pretty(&rows)?);
-        return Ok(ExitCode::SUCCESS);
-    }
-    println!(
-        "{:<12} {:<16} {:<10} {:<13} {:>6}",
-        "Language", "Indexer", "Installed", "Maturity", "Edges"
-    );
-    println!("{}", "-".repeat(61));
-    for r in &rows {
+    } else {
         println!(
             "{:<12} {:<16} {:<10} {:<13} {:>6}",
-            r.language,
-            r.indexer,
-            if r.installed { "yes" } else { "no" },
-            r.maturity.as_str(),
-            r.scip_edges
+            "Language", "Indexer", "Installed", "Maturity", "Edges"
         );
+        println!("{}", "-".repeat(61));
+        for r in &rows {
+            println!(
+                "{:<12} {:<16} {:<10} {:<13} {:>6}",
+                r.language,
+                r.indexer,
+                if r.installed { "yes" } else { "no" },
+                r.maturity.as_str(),
+                r.scip_edges
+            );
+        }
+    }
+    if !unverified.is_empty() {
+        eprintln!(
+            "error: stable SCIP language(s) have zero scip_resolved edges: {}",
+            unverified.join(", ")
+        );
+        return Ok(ExitCode::FAILURE);
     }
     Ok(ExitCode::SUCCESS)
 }

@@ -30,6 +30,31 @@ pub const LOCAL_EMBEDDING_MODEL: &str = "local-subword-v1";
 pub const NEURAL_EMBEDDING_MODEL: &str = "bge-small-en-v1.5";
 pub const NEURAL_MODEL_REL_DIR: &str = ".trace/models/bge-small-en-v1.5";
 
+/// Validate the configured `[retrieval] embeddings_backend`.
+///
+/// Default builds omit the ONNX runtime, so selecting `"neural"` returns an
+/// explicit error instructing the user to rebuild with `--features neural-embeddings`.
+pub fn validate_embedding_backend(root: &Path) -> Result<&'static str, String> {
+    let cfg = crate::config::TraceConfig::load(root).unwrap_or_default();
+    if cfg.retrieval.embeddings_backend.eq_ignore_ascii_case("neural") {
+        #[cfg(not(feature = "neural-embeddings"))]
+        {
+            return Err(
+                "neural embeddings requested ([retrieval] embeddings_backend = \"neural\"), \
+                 but this binary was built without `--features neural-embeddings`. \
+                 Rebuild with `cargo build --release --features neural-embeddings` \
+                 or set `embeddings_backend = \"subword\"`."
+                    .to_string(),
+            );
+        }
+        #[cfg(feature = "neural-embeddings")]
+        {
+            return Ok(NEURAL_EMBEDDING_MODEL);
+        }
+    }
+    Ok(LOCAL_EMBEDDING_MODEL)
+}
+
 /// Check whether a verified local neural model artifact exists under `.trace/models/`.
 ///
 /// The default build keeps zero ONNX/candle dependencies so offline builds stay

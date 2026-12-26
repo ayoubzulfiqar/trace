@@ -18,6 +18,12 @@ path = "src/main.rs"
 name = "trace"
 path = "src/lib.rs"
 
+[features]
+default = []
+# Opt-in gate for neural embedding runtime (`bge-small-en-v1.5`).
+# Keeps default builds offline and small. Wire `dep:fastembed` here when ONNX weights are enabled in CI.
+neural-embeddings = []
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }

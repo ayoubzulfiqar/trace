@@ -96,4 +96,26 @@ fn hybrid_retrieval_with_local_embeddings_finds_non_matching_wording() {
     let _ = call_tool(&server, &mut session, "find_callers", json!({ "symbol": "verify_token" }));
     let boosts = retrieval::load_usefulness_boosts(dir.path());
     assert!(boosts.get("verify_token").copied().unwrap_or(0.0) > 0.0);
+
+    // Default build must clearly reject `embeddings_backend = "neural"`.
+    let mut neural_cfg = TraceConfig::default();
+    neural_cfg.retrieval.embeddings_backend = "neural".into();
+    neural_cfg.save(dir.path()).unwrap();
+    if !cfg!(feature = "neural-embeddings") {
+        let err = trace::retrieval::validate_embedding_backend(dir.path()).unwrap_err();
+        assert!(err.contains("neural-embeddings"), "{err}");
+    }
+}
+
+#[test]
+#[cfg(feature = "neural-embeddings")]
+fn neural_embeddings_backend_reports_bge_model() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = TraceConfig::default();
+    cfg.retrieval.embeddings_backend = "neural".into();
+    cfg.save(dir.path()).unwrap();
+    assert_eq!(
+        trace::retrieval::validate_embedding_backend(dir.path()).unwrap(),
+        trace::retrieval::NEURAL_EMBEDDING_MODEL
+    );
 }

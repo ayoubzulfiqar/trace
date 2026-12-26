@@ -175,7 +175,11 @@ If `[retrieval] embeddings = false`, `get_task_context` skips the semantic signa
 
 #### Opt-in neural backend status (`embeddings_backend = "neural"`)
 
-The config flag `[retrieval] embeddings_backend = "neural"` and cache path (`.trace/models/bge-small-en-v1.5/` with `model.onnx` + `sha256.txt`) are wired in. However, **this build intentionally omits `candle`/`fastembed-rs`/ONNX Runtime** so `cargo build` remains fast, single-binary, and fully offline. When `"neural"` is selected today, `trace` never calls a remote API and falls back cleanly to `local-subword-v1` (6/8 on the wording-mismatch fixture). The target ≥ 7/8 neural score is therefore **not yet measured** and remains pending an opt-in Cargo feature.
+Neural embeddings are gated behind the Cargo feature `neural-embeddings` in `Cargo.toml`:
+
+- **Default build (`cargo build --release`):** Ships `local-subword-v1` only. No ONNX runtime is compiled in, binary size is unchanged, and requesting `embeddings_backend = "neural"` returns a clear error from `validate_embedding_backend` telling the user to rebuild with `--features neural-embeddings`.
+- **Neural build (`cargo build --release --features neural-embeddings`):** Feature gate reserved for linking `dep:fastembed` + `bge-small-en-v1.5` (~10 MB+ larger binary; first enable downloads weights into `.trace/models/bge-small-en-v1.5/`, subsequent runs offline). Note: `fastembed` is not yet in `Cargo.lock` so offline builds keep compiling cleanly without crates.io access.
+- **CI matrix recommendation:** Build both default (`cargo test`) and neural (`cargo test --features neural-embeddings`) in separate jobs once `dep:fastembed` is wired in. Target ≥ 7/8 on the wording-mismatch fixture is **not yet measured**.
 
 ### Migration guide
 

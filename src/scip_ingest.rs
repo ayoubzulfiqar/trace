@@ -149,6 +149,14 @@ pub struct ScipLanguageStatus {
     pub scip_edges: usize,
 }
 
+/// Return languages marked `stable` that currently have zero persisted `scip_resolved` edges.
+pub fn unverified_stable_languages(rows: &[ScipLanguageStatus]) -> Vec<String> {
+    rows.iter()
+        .filter(|r| r.maturity == ScipMaturity::Stable && r.scip_edges == 0)
+        .map(|r| r.language.clone())
+        .collect()
+}
+
 /// Inspect installed SCIP indexers and persisted SCIP edge counts per language.
 pub fn scip_status(root: &Path) -> Vec<ScipLanguageStatus> {
     let cfg = TraceConfig::load(root).unwrap_or_default();
@@ -703,5 +711,28 @@ mod tests {
         std::fs::write(&scip_file, []).unwrap();
         let err = ingest_scip_file(dir.path(), &scip_file, "ruby").unwrap_err();
         assert!(err.contains("does not support 'ruby'"));
+    }
+
+    #[test]
+    fn unverified_stable_languages_flags_zero_edge_stable_rows() {
+        let rows = vec![
+            ScipLanguageStatus {
+                language: "java".into(),
+                indexer: "scip-java".into(),
+                installed: true,
+                enabled: true,
+                maturity: ScipMaturity::Stable,
+                scip_edges: 0,
+            },
+            ScipLanguageStatus {
+                language: "go".into(),
+                indexer: "scip-go".into(),
+                installed: false,
+                enabled: true,
+                maturity: ScipMaturity::Experimental,
+                scip_edges: 0,
+            },
+        ];
+        assert_eq!(unverified_stable_languages(&rows), vec!["java"]);
     }
 }

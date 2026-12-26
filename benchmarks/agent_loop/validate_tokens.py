@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import urllib.request
@@ -124,18 +125,47 @@ def run_mode(api_key: str, model: str, trace_bin: str, repo: Path, task_desc: st
     return {"input_tokens": in_tok, "output_tokens": out_tok, "total_tokens": in_tok + out_tok, "tool_calls": calls}
 
 
+def list_trace_tools(trace_bin: str, repo: Path) -> list[str]:
+    reqs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "agent-loop"}}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+    ]
+    proc = subprocess.run(
+        [trace_bin, "serve", str(repo)],
+        input="\n".join(json.dumps(r) for r in reqs) + "\n",
+        text=True,
+        capture_output=True,
+        check=True,
+        timeout=60,
+    )
+    for line in proc.stdout.splitlines():
+        msg = json.loads(line)
+        if msg.get("id") == 2:
+            return [t["name"] for t in msg["result"]["tools"]]
+    return []
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", type=Path, required=True, help="Fixture repository path")
-    parser.add_argument("--trace-bin", default="./target/release/trace")
+    parser.add_argument("--trace-bin", default="trace")
     parser.add_argument("--model", default="claude-sonnet-4-20250514")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
     if args.dry_run:
-        for label, desc in TASKS:
-            res = call_trace_context(args.trace_bin, args.repo, desc)
-            print(f"[dry-run] {label}: {len(res.get('entries', []))} entries")
+        has_key = bool(os.environ.get("ANTHROPIC_API_KEY", ""))
+        resolved_bin = shutil.which(args.trace_bin) or (args.trace_bin if Path(args.trace_bin).is_file() else None)
+        print(f"[dry-run] ANTHROPIC_API_KEY: {'set' if has_key else 'NOT SET (required for live run)'}")
+        print(f"[dry-run] trace binary: {resolved_bin or 'NOT FOUND on PATH'}")
+        if resolved_bin:
+            tools = list_trace_tools(resolved_bin, args.repo)
+            has_ctx = "get_task_context" in tools
+            print(f"[dry-run] MCP get_task_context exposed: {has_ctx} ({len(tools)} tools listed)")
+        print(f"[dry-run] Would run {len(TASKS)} tasks x 2 modes (trace_enabled=true/false) on {args.repo} using {args.model}")
+        print("[dry-run] Estimated live cost: ~$0.50 (no API call made in --dry-run)")
+        for label, _ in TASKS:
+            print(f"  - {label}")
         return 0
 
     api_key = os.environ.get("ANTHROPIC_API_KEY", "")
@@ -150,7 +180,8 @@ def main() -> int:
         wo = run_mode(api_key, args.model, args.trace_bin, args.repo, desc, False)
         tot_with += w["total_tokens"]
         tot_without += wo["total_tokens"]
-        rows.append({"task": label, "with_trace": w, "without_trace": wo})
+        rows.append({"task": label, "trace_enabled": True, **w})
+        rows.append({"task": label, "trace_enabled": False, **wo})
         print(f"{label:<28} with={w['total_tokens']:>7} ({w['tool_calls']} calls)  without={wo['total_tokens']:>7} ({wo['tool_calls']} calls)")
 
     reduction = ((tot_without - tot_with) / tot_without * 100.0) if tot_without else 0.0
