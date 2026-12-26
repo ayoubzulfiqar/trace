@@ -21,8 +21,35 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Languages currently enabled for the SCIP ingestion pilot.
-pub const PILOT_LANGUAGES: &[&str] = &["typescript", "python"];
+/// Languages enabled for SCIP ingestion beyond the initial TS/Python pilot.
+pub const PILOT_LANGUAGES: &[&str] = &[
+    "typescript",
+    "python",
+    "java",
+    "go",
+    "rust",
+    "csharp",
+    "kotlin",
+];
+
+/// Maturity label for a registered SCIP language integration.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ScipMaturity {
+    Stable,
+    Experimental,
+    Unsupported,
+}
+
+impl ScipMaturity {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Experimental => "experimental",
+            Self::Unsupported => "unsupported",
+        }
+    }
+}
 
 /// Definition of one external SCIP indexer in the thin registry.
 #[derive(Debug, Clone)]
@@ -31,6 +58,7 @@ pub struct IndexerSpec {
     pub default_binary: &'static str,
     pub default_args: &'static [&'static str],
     pub pilot_enabled: bool,
+    pub maturity: ScipMaturity,
 }
 
 /// Per-language SCIP indexer registry.
@@ -43,48 +71,114 @@ pub const INDEXER_REGISTRY: &[IndexerSpec] = &[
         default_binary: "scip-typescript",
         default_args: &["index"],
         pilot_enabled: true,
+        maturity: ScipMaturity::Experimental,
     },
     IndexerSpec {
         lang: "python",
         default_binary: "scip-python",
         default_args: &["index", "."],
         pilot_enabled: true,
-    },
-    IndexerSpec {
-        lang: "rust",
-        default_binary: "rust-analyzer",
-        default_args: &["scip", "."],
-        pilot_enabled: false,
+        maturity: ScipMaturity::Experimental,
     },
     IndexerSpec {
         lang: "java",
         default_binary: "scip-java",
         default_args: &["index"],
-        pilot_enabled: false,
+        pilot_enabled: true,
+        maturity: ScipMaturity::Experimental,
     },
     IndexerSpec {
         lang: "go",
         default_binary: "scip-go",
         default_args: &[],
-        pilot_enabled: false,
+        pilot_enabled: true,
+        maturity: ScipMaturity::Experimental,
+    },
+    IndexerSpec {
+        lang: "rust",
+        default_binary: "rust-analyzer",
+        default_args: &["scip", "."],
+        pilot_enabled: true,
+        maturity: ScipMaturity::Experimental,
+    },
+    IndexerSpec {
+        lang: "csharp",
+        default_binary: "scip-dotnet",
+        default_args: &["index"],
+        pilot_enabled: true,
+        maturity: ScipMaturity::Experimental,
+    },
+    IndexerSpec {
+        lang: "kotlin",
+        default_binary: "scip-java",
+        default_args: &["index"],
+        pilot_enabled: true,
+        maturity: ScipMaturity::Experimental,
     },
     IndexerSpec {
         lang: "ruby",
         default_binary: "scip-ruby",
         default_args: &[],
         pilot_enabled: false,
+        maturity: ScipMaturity::Unsupported,
     },
 ];
 
-/// Normalize language aliases (`ts`/`tsx` -> `typescript`, `py` -> `python`).
+/// Normalize language aliases (`ts`/`tsx` -> `typescript`, `py` -> `python`, `cs`/`c#` -> `csharp`, etc.).
 pub fn canonical_lang(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "ts" | "tsx" | "typescript" => "typescript".to_string(),
         "py" | "python" => "python".to_string(),
         "rs" | "rust" => "rust".to_string(),
         "js" | "javascript" => "javascript".to_string(),
+        "cs" | "c#" | "csharp" | "c-sharp" => "csharp".to_string(),
+        "kt" | "kts" | "kotlin" => "kotlin".to_string(),
+        "golang" | "go" => "go".to_string(),
         other => other.to_string(),
     }
+}
+
+/// Status row returned by `trace scip status`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScipLanguageStatus {
+    pub language: String,
+    pub indexer: String,
+    pub installed: bool,
+    pub enabled: bool,
+    pub maturity: ScipMaturity,
+    pub scip_edges: usize,
+}
+
+/// Inspect installed SCIP indexers and persisted SCIP edge counts per language.
+pub fn scip_status(root: &Path) -> Vec<ScipLanguageStatus> {
+    let cfg = TraceConfig::load(root).unwrap_or_default();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let db_path = root.join(".trace/trace.db");
+    if db_path.is_file() {
+        if let Ok(store) = TraceStore::open(&db_path) {
+            if let Ok(edges) = store.load_scip_edges() {
+                for edge in edges {
+                    *counts.entry(canonical_lang(&edge.language)).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    INDEXER_REGISTRY
+        .iter()
+        .map(|spec| {
+            let cmd = resolve_indexer_command(&cfg, spec.lang)
+                .unwrap_or_else(|| spec.default_binary.to_string());
+            let bin = cmd.split_whitespace().next().unwrap_or(spec.default_binary);
+            ScipLanguageStatus {
+                language: spec.lang.to_string(),
+                indexer: bin.to_string(),
+                installed: binary_exists(bin),
+                enabled: spec.pilot_enabled,
+                maturity: spec.maturity,
+                scip_edges: counts.get(spec.lang).copied().unwrap_or(0),
+            }
+        })
+        .collect()
 }
 
 /// Look up an indexer spec by language name or alias.
@@ -184,8 +278,10 @@ pub fn run_available_indexers(root: &Path, languages: &[String]) -> Vec<IndexerO
             outcomes.push(IndexerOutcome::Skipped {
                 lang,
                 command: cmd_line,
-                reason: "language outside SCIP pilot (typescript, python); keeping tree_sitter edges"
-                    .to_string(),
+                reason: format!(
+                    "language outside enabled SCIP registry ({}); keeping tree_sitter edges",
+                    PILOT_LANGUAGES.join(", ")
+                ),
             });
             continue;
         }
@@ -402,8 +498,6 @@ pub fn parse_scip_bytes(bytes: &[u8]) -> Result<Index, String> {
 }
 
 /// Ingest a `.scip` file into `<root>/.trace/trace.db`.
-///
-/// Only pilot languages (`typescript`, `python`) are accepted here.
 pub fn ingest_scip_file(
     root: &Path,
     scip_path: &Path,
@@ -412,7 +506,8 @@ pub fn ingest_scip_file(
     let canon = canonical_lang(lang);
     if !PILOT_LANGUAGES.contains(&canon.as_str()) {
         return Err(format!(
-            "SCIP pilot supports TypeScript and Python only (got '{lang}'); leaving Tree-sitter edges in place"
+            "SCIP ingestion does not support '{lang}' yet (enabled: {}); leaving Tree-sitter edges in place",
+            PILOT_LANGUAGES.join(", ")
         ));
     }
     let bytes = std::fs::read(scip_path)
@@ -602,11 +697,11 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_pilot_language_on_ingest() {
+    fn rejects_unsupported_language_on_ingest() {
         let dir = tempfile::TempDir::new().unwrap();
         let scip_file = dir.path().join("index.scip");
         std::fs::write(&scip_file, []).unwrap();
-        let err = ingest_scip_file(dir.path(), &scip_file, "java").unwrap_err();
-        assert!(err.contains("TypeScript and Python only"));
+        let err = ingest_scip_file(dir.path(), &scip_file, "ruby").unwrap_err();
+        assert!(err.contains("does not support 'ruby'"));
     }
 }

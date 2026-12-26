@@ -157,7 +157,7 @@ enum Commands {
         #[command(subcommand)]
         action: TopologyAction,
     },
-    /// SCIP compiler-verified index ingestion (pilot: TypeScript and Python)
+    /// SCIP compiler-verified index ingestion and status
     Scip {
         #[command(subcommand)]
         action: ScipAction,
@@ -342,13 +342,22 @@ enum TopologyAction {
 
 #[derive(Subcommand)]
 enum ScipAction {
-    /// Ingest a .scip protobuf index file (pilot: typescript, python)
+    /// Ingest a .scip protobuf index file
     Ingest {
         /// Path to the .scip index file
         path: PathBuf,
-        /// Source language (typescript or python)
+        /// Source language (typescript, python, java, go, rust, csharp, kotlin)
         #[arg(long)]
         lang: String,
+        /// Project root (default: discovered from the current directory)
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show installed SCIP indexers, maturity labels, and persisted SCIP edge counts
+    Status {
         /// Project root (default: discovered from the current directory)
         #[arg(long)]
         root: Option<PathBuf>,
@@ -555,6 +564,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 root,
                 json,
             } => return scip_ingest_cmd(resolve_root(root)?, path, lang, json),
+            ScipAction::Status { root, json } => {
+                return scip_status_cmd(resolve_root(root)?, json)
+            }
         },
         Commands::Publish {
             to,
@@ -1191,6 +1203,30 @@ fn topology_scan(root: PathBuf, as_json: bool) -> Result<ExitCode> {
             stats.symbols_total,
             stats.call_edges_total,
             stats.dependency_edges
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn scip_status_cmd(root: PathBuf, as_json: bool) -> Result<ExitCode> {
+    let rows = trace::scip_ingest::scip_status(&root);
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!(
+        "{:<12} {:<16} {:<10} {:<13} {:>6}",
+        "Language", "Indexer", "Installed", "Maturity", "Edges"
+    );
+    println!("{}", "-".repeat(61));
+    for r in &rows {
+        println!(
+            "{:<12} {:<16} {:<10} {:<13} {:>6}",
+            r.language,
+            r.indexer,
+            if r.installed { "yes" } else { "no" },
+            r.maturity.as_str(),
+            r.scip_edges
         );
     }
     Ok(ExitCode::SUCCESS)

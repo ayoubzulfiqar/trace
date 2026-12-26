@@ -126,3 +126,169 @@ fn scip_ingestion_prefers_scip_resolved_over_ambiguous_tree_sitter_overload() {
     assert_eq!(callers[0]["file"], "src/app.ts");
     assert_eq!(callers[0]["line"], 3);
 }
+
+struct OverloadCase<'a> {
+    lang: &'a str,
+    scip_lang: &'a str,
+    defs_file: &'a str,
+    defs_src: &'a str,
+    app_file: &'a str,
+    app_src: &'a str,
+    def_line_0based: i32,
+    app_def_line_0based: i32,
+    call_line_0based: i32,
+    target_symbol_scip: &'a str,
+    caller_symbol_scip: &'a str,
+    query_symbol: &'a str,
+    expected_via: &'a str,
+}
+
+fn assert_language_overload_scip_resolved(c: OverloadCase<'_>) {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join(c.defs_file).parent().unwrap()).unwrap();
+    std::fs::create_dir_all(dir.path().join(c.app_file).parent().unwrap()).unwrap();
+    std::fs::write(dir.path().join(c.defs_file), c.defs_src).unwrap();
+    std::fs::write(dir.path().join(c.app_file), c.app_src).unwrap();
+
+    let mut idx = Index::new();
+    let mut doc_defs = Document::new();
+    doc_defs.relative_path = c.defs_file.into();
+    doc_defs.language = c.scip_lang.into();
+    let mut def_occ = Occurrence::new();
+    def_occ.range = vec![c.def_line_0based, 0, 6];
+    def_occ.symbol = c.target_symbol_scip.into();
+    def_occ.symbol_roles = SymbolRole::Definition as i32;
+    doc_defs.occurrences.push(def_occ);
+    idx.documents.push(doc_defs);
+
+    let mut doc_app = Document::new();
+    doc_app.relative_path = c.app_file.into();
+    doc_app.language = c.scip_lang.into();
+    let mut def_caller = Occurrence::new();
+    def_caller.range = vec![c.app_def_line_0based, 0, 6];
+    def_caller.symbol = c.caller_symbol_scip.into();
+    def_caller.symbol_roles = SymbolRole::Definition as i32;
+    doc_app.occurrences.push(def_caller);
+
+    let mut call_occ = Occurrence::new();
+    call_occ.range = vec![c.call_line_0based, 4, 10];
+    call_occ.symbol = c.target_symbol_scip.into();
+    call_occ.symbol_roles = 0;
+    doc_app.occurrences.push(call_occ);
+    idx.documents.push(doc_app);
+
+    let scip_file = dir.path().join("index.scip");
+    std::fs::write(&scip_file, idx.write_to_bytes().unwrap()).unwrap();
+
+    let mut cfg = TraceConfig::default();
+    cfg.scip.enabled = true;
+    cfg.save(dir.path()).unwrap();
+
+    let report = scip_ingest::ingest_scip_file(dir.path(), &scip_file, c.lang).unwrap();
+    assert_eq!(report.edges_ingested, 1, "{}", c.lang);
+
+    let status = scip_ingest::scip_status(dir.path());
+    let row = status.iter().find(|r| r.language == c.lang).unwrap();
+    assert_eq!(row.scip_edges, 1, "{}", c.lang);
+    assert!(row.enabled, "{}", c.lang);
+
+    let server = Server::new(dir.path().to_path_buf());
+    let mut session = init(&server);
+    let (after, err) = call_tool(
+        &server,
+        &mut session,
+        "find_callers",
+        json!({ "symbol": c.query_symbol }),
+    );
+    assert!(!err, "{}: {after}", c.lang);
+    let callers = after["callers"].as_array().unwrap();
+    assert!(!callers.is_empty(), "{}: {after}", c.lang);
+    assert_eq!(callers[0]["resolution_tier"], "scip_resolved", "{}", c.lang);
+    assert_eq!(callers[0]["via"], c.expected_via, "{}", c.lang);
+    assert_eq!(callers[0]["file"], c.app_file, "{}", c.lang);
+    assert_eq!(callers[0]["line"], c.call_line_0based + 1, "{}", c.lang);
+}
+
+#[test]
+fn scip_expansion_resolves_java_go_rust_csharp_and_kotlin_overloads() {
+    let cases = [
+        OverloadCase {
+            lang: "java",
+            scip_lang: "Java",
+            defs_file: "src/Formatters.java",
+            defs_src: "class TextFmt {\n  String format(String s) { return s; }\n}\nclass NumFmt {\n  String format(int n) { return String.valueOf(n); }\n}\n",
+            app_file: "src/App.java",
+            app_src: "class App {\n  String run(NumFmt f) {\n    return f.format(42);\n  }\n}\n",
+            def_line_0based: 4,
+            app_def_line_0based: 1,
+            call_line_0based: 2,
+            target_symbol_scip: "scip-java maven app 1.0 `Formatters.java`/NumFmt#format(int).",
+            caller_symbol_scip: "scip-java maven app 1.0 `App.java`/App#run().",
+            query_symbol: "NumFmt.format",
+            expected_via: "NumFmt",
+        },
+        OverloadCase {
+            lang: "go",
+            scip_lang: "Go",
+            defs_file: "formatters.go",
+            defs_src: "package app\ntype TextFmt struct{}\nfunc (t TextFmt) Format(s string) string { return s }\ntype NumFmt struct{}\nfunc (n NumFmt) Format(v int) string { return \"\" }\n",
+            app_file: "main.go",
+            app_src: "package app\nfunc Run(f NumFmt) string {\n\treturn f.Format(42)\n}\n",
+            def_line_0based: 4,
+            app_def_line_0based: 1,
+            call_line_0based: 2,
+            target_symbol_scip: "scip-go gomod app 1.0 `formatters.go`/NumFmt#Format().",
+            caller_symbol_scip: "scip-go gomod app 1.0 `main.go`/Run().",
+            query_symbol: "NumFmt.Format",
+            expected_via: "NumFmt",
+        },
+        OverloadCase {
+            lang: "rust",
+            scip_lang: "Rust",
+            defs_file: "src/formatters.rs",
+            defs_src: "pub struct TextFmt;\nimpl TextFmt { pub fn format(&self, s: &str) -> String { s.into() } }\npub struct NumFmt;\nimpl NumFmt { pub fn format(&self, n: i32) -> String { n.to_string() } }\n",
+            app_file: "src/app.rs",
+            app_src: "use crate::formatters::NumFmt;\npub fn run(f: &NumFmt) -> String {\n    f.format(42)\n}\n",
+            def_line_0based: 3,
+            app_def_line_0based: 1,
+            call_line_0based: 2,
+            target_symbol_scip: "rust-analyzer cargo app 0.1.0 `src/formatters.rs`/NumFmt#format().",
+            caller_symbol_scip: "rust-analyzer cargo app 0.1.0 `src/app.rs`/run().",
+            query_symbol: "NumFmt.format",
+            expected_via: "NumFmt",
+        },
+        OverloadCase {
+            lang: "csharp",
+            scip_lang: "CSharp",
+            defs_file: "Formatters.cs",
+            defs_src: "class TextFmt {\n  public string Format(string s) => s;\n}\nclass NumFmt {\n  public string Format(int n) => n.ToString();\n}\n",
+            app_file: "App.cs",
+            app_src: "class App {\n  public string Run(NumFmt f) {\n    return f.Format(42);\n  }\n}\n",
+            def_line_0based: 4,
+            app_def_line_0based: 1,
+            call_line_0based: 2,
+            target_symbol_scip: "scip-dotnet nuget app 1.0 `Formatters.cs`/NumFmt#Format().",
+            caller_symbol_scip: "scip-dotnet nuget app 1.0 `App.cs`/App#Run().",
+            query_symbol: "NumFmt.Format",
+            expected_via: "NumFmt",
+        },
+        OverloadCase {
+            lang: "kotlin",
+            scip_lang: "Kotlin",
+            defs_file: "src/Formatters.kt",
+            defs_src: "class TextFmt {\n  fun format(s: String): String = s\n}\nclass NumFmt {\n  fun format(n: Int): String = n.toString()\n}\n",
+            app_file: "src/App.kt",
+            app_src: "fun run(f: NumFmt): String {\n  return f.format(42)\n}\n",
+            def_line_0based: 4,
+            app_def_line_0based: 0,
+            call_line_0based: 1,
+            target_symbol_scip: "scip-java maven app 1.0 `Formatters.kt`/NumFmt#format(Int).",
+            caller_symbol_scip: "scip-java maven app 1.0 `App.kt`/run().",
+            query_symbol: "NumFmt.format",
+            expected_via: "NumFmt",
+        },
+    ];
+    for case in cases {
+        assert_language_overload_scip_resolved(case);
+    }
+}
