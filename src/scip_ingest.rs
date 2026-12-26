@@ -428,6 +428,45 @@ fn occurrence_line(range: &[i32]) -> usize {
     range.first().copied().unwrap_or(0).max(0) as usize + 1
 }
 
+/// Extract a 1-based inclusive `(start_line, end_line)` from a SCIP `enclosing_range`.
+/// SCIP ranges have 3 elements (`[line, start_col, end_col]`) or 4 elements
+/// (`[start_line, start_col, end_line, end_col]`).
+fn enclosing_line_span(occ: &scip::types::Occurrence) -> Option<(usize, usize)> {
+    let er = &occ.enclosing_range;
+    if er.len() >= 4 {
+        let s = er[0].max(0) as usize + 1;
+        let e = er[2].max(0) as usize + 1;
+        Some((s, e.max(s)))
+    } else if er.len() == 3 {
+        let l = er[0].max(0) as usize + 1;
+        Some((l, l))
+    } else {
+        None
+    }
+}
+
+/// Pick the innermost enclosing definition for `line`:
+/// 1. Prefer definitions with an explicit `enclosing_range` containing `line`,
+///    picking the **smallest** span (breaking ties by latest start line).
+/// 2. Fall back to the latest definition starting at or before `line`.
+fn pick_innermost_caller(defs: &[(usize, Option<usize>, String)], line: usize) -> String {
+    if let Some((_, _, name)) = defs
+        .iter()
+        .filter_map(|(s, e_opt, name)| {
+            let e = (*e_opt)?;
+            (*s <= line && line <= e).then_some((e.saturating_sub(*s), *s, name))
+        })
+        .min_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)))
+    {
+        return name.clone();
+    }
+    defs.iter()
+        .rev()
+        .find(|(def_line, _, _)| *def_line <= line)
+        .map(|(_, _, c)| c.clone())
+        .unwrap_or_else(|| MODULE_SCOPE.to_string())
+}
+
 /// Convert a decoded `scip::types::Index` into persisted [`ScipEdgeRecord`]s.
 pub fn extract_scip_edges(index: &Index, language: &str) -> (usize, Vec<ScipEdgeRecord>) {
     let lang = canonical_lang(language);
@@ -458,7 +497,7 @@ pub fn extract_scip_edges(index: &Index, language: &str) -> (usize, Vec<ScipEdge
 
     for doc in &index.documents {
         let file = normalize_rel(&doc.relative_path);
-        let mut doc_defs: Vec<(usize, String)> = doc
+        let mut doc_defs: Vec<(usize, Option<usize>, String)> = doc
             .occurrences
             .iter()
             .filter(|o| {
@@ -467,16 +506,19 @@ pub fn extract_scip_edges(index: &Index, language: &str) -> (usize, Vec<ScipEdge
                     && (o.symbol_roles & SymbolRole::Definition as i32) != 0
             })
             .filter_map(|o| {
-                let line = occurrence_line(&o.range);
+                let (start_line, end_line) = match enclosing_line_span(o) {
+                    Some((s, e)) => (s, Some(e)),
+                    None => (occurrence_line(&o.range), None),
+                };
                 let (q, name) = parse_scip_symbol(&o.symbol)?;
                 let caller = match q {
                     Some(parent) => format!("{parent}.{name}"),
                     None => name,
                 };
-                Some((line, caller))
+                Some((start_line, end_line, caller))
             })
             .collect();
-        doc_defs.sort_by_key(|(line, _)| *line);
+        doc_defs.sort_by_key(|(line, _, _)| *line);
 
         for occ in &doc.occurrences {
             if occ.symbol.is_empty() || occ.symbol.starts_with("local ") {
@@ -491,12 +533,7 @@ pub fn extract_scip_edges(index: &Index, language: &str) -> (usize, Vec<ScipEdge
             let Some((qual, callee)) = parse_scip_symbol(&occ.symbol) else {
                 continue;
             };
-            let caller = doc_defs
-                .iter()
-                .rev()
-                .find(|(def_line, _)| *def_line <= line)
-                .map(|(_, c)| c.clone())
-                .unwrap_or_else(|| MODULE_SCOPE.to_string());
+            let caller = pick_innermost_caller(&doc_defs, line);
             let target_file = def_locations.get(&occ.symbol).map(|(f, _, _, _)| f.clone());
             let key = (
                 file.clone(),
@@ -773,5 +810,42 @@ mod tests {
         assert_eq!(strict.fail, vec!["java", "rust"]);
         assert!(strict.warn_missing.is_empty());
         assert_eq!(unverified_stable_languages(&rows), vec!["java", "rust"]);
+    }
+
+    #[test]
+    fn innermost_enclosing_symbol_wins_over_outer_constructor() {
+        let mut idx = Index::new();
+        let mut doc = scip::types::Document::new();
+        doc.relative_path = "src/union.ts".into();
+        doc.language = "TypeScript".into();
+
+        // Outer constructor spanning lines 1..20 (0-based: 0..19)
+        let mut outer = scip::types::Occurrence::new();
+        outer.range = vec![0, 13, 21];
+        outer.enclosing_range = vec![0, 0, 19, 1];
+        outer.symbol = "scip-typescript npm zod 1.0 `union.ts`/ZodUnion().".into();
+        outer.symbol_roles = SymbolRole::Definition as i32;
+        doc.occurrences.push(outer);
+
+        // Nested helper spanning lines 5..12 (0-based: 4..11)
+        let mut inner = scip::types::Occurrence::new();
+        inner.range = vec![4, 11, 29];
+        inner.enclosing_range = vec![4, 2, 11, 3];
+        inner.symbol = "scip-typescript npm zod 1.0 `union.ts`/handleUnionResults().".into();
+        inner.symbol_roles = SymbolRole::Definition as i32;
+        doc.occurrences.push(inner);
+
+        // Call to cleanRegex on line 8 (0-based: 7) inside nested helper
+        let mut call = scip::types::Occurrence::new();
+        call.range = vec![7, 10, 20];
+        call.symbol = "scip-typescript npm zod 1.0 `util.ts`/cleanRegex().".into();
+        call.symbol_roles = 0;
+        doc.occurrences.push(call);
+
+        idx.documents.push(doc);
+        let (_, edges) = extract_scip_edges(&idx, "typescript");
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].callee, "cleanRegex");
+        assert_eq!(edges[0].caller, "handleUnionResults");
     }
 }
