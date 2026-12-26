@@ -387,6 +387,9 @@ enum ScipAction {
         /// Project root (default: discovered from the current directory)
         #[arg(long)]
         root: Option<PathBuf>,
+        /// Fail on any stable language with zero SCIP edges even if its indexer is not on PATH
+        #[arg(long)]
+        strict: bool,
         /// Machine-readable output
         #[arg(long)]
         json: bool,
@@ -602,8 +605,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 root,
                 json,
             } => return scip_ingest_cmd(resolve_root(root)?, path, lang, json),
-            ScipAction::Status { root, json } => {
-                return scip_status_cmd(resolve_root(root)?, json)
+            ScipAction::Status { root, strict, json } => {
+                return scip_status_cmd(resolve_root(root)?, strict, json)
             }
         },
         Commands::Publish {
@@ -1339,9 +1342,9 @@ fn topology_scan(root: PathBuf, as_json: bool) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn scip_status_cmd(root: PathBuf, as_json: bool) -> Result<ExitCode> {
+fn scip_status_cmd(root: PathBuf, strict: bool, as_json: bool) -> Result<ExitCode> {
     let rows = trace::scip_ingest::scip_status(&root);
-    let unverified = trace::scip_ingest::unverified_stable_languages(&rows);
+    let gate = trace::scip_ingest::evaluate_scip_status_gate(&rows, strict);
     if as_json {
         println!("{}", serde_json::to_string_pretty(&rows)?);
     } else {
@@ -1361,10 +1364,16 @@ fn scip_status_cmd(root: PathBuf, as_json: bool) -> Result<ExitCode> {
             );
         }
     }
-    if !unverified.is_empty() {
+    if !gate.warn_missing.is_empty() {
+        eprintln!(
+            "warning: stable SCIP language(s) have zero scip_resolved edges (indexer not on PATH): {}",
+            gate.warn_missing.join(", ")
+        );
+    }
+    if !gate.fail.is_empty() {
         eprintln!(
             "error: stable SCIP language(s) have zero scip_resolved edges: {}",
-            unverified.join(", ")
+            gate.fail.join(", ")
         );
         return Ok(ExitCode::FAILURE);
     }

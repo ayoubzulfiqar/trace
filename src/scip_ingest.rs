@@ -149,12 +149,36 @@ pub struct ScipLanguageStatus {
     pub scip_edges: usize,
 }
 
+/// Outcome of evaluating `trace scip status` exit-code rules.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScipStatusGate {
+    /// Stable languages with 0 edges whose indexer is not installed (warn only unless `--strict`).
+    pub warn_missing: Vec<String>,
+    /// Stable languages with 0 edges that must fail `trace scip status` (installed, or `--strict`).
+    pub fail: Vec<String>,
+}
+
+/// Evaluate `trace scip status` exit-code gating for `stable` languages:
+/// - Indexer not on `PATH` (and not `--strict`) -> warn and exit 0
+/// - Indexer on `PATH` with 0 `scip_edges` -> fail (exit non-zero)
+/// - `--strict` -> fail regardless of whether the indexer is installed
+pub fn evaluate_scip_status_gate(rows: &[ScipLanguageStatus], strict: bool) -> ScipStatusGate {
+    let mut gate = ScipStatusGate::default();
+    for r in rows {
+        if r.maturity == ScipMaturity::Stable && r.scip_edges == 0 {
+            if r.installed || strict {
+                gate.fail.push(r.language.clone());
+            } else {
+                gate.warn_missing.push(r.language.clone());
+            }
+        }
+    }
+    gate
+}
+
 /// Return languages marked `stable` that currently have zero persisted `scip_resolved` edges.
 pub fn unverified_stable_languages(rows: &[ScipLanguageStatus]) -> Vec<String> {
-    rows.iter()
-        .filter(|r| r.maturity == ScipMaturity::Stable && r.scip_edges == 0)
-        .map(|r| r.language.clone())
-        .collect()
+    evaluate_scip_status_gate(rows, true).fail
 }
 
 /// Inspect installed SCIP indexers and persisted SCIP edge counts per language.
@@ -714,12 +738,20 @@ mod tests {
     }
 
     #[test]
-    fn unverified_stable_languages_flags_zero_edge_stable_rows() {
+    fn scip_status_gate_respects_installed_and_strict() {
         let rows = vec![
             ScipLanguageStatus {
                 language: "java".into(),
                 indexer: "scip-java".into(),
                 installed: true,
+                enabled: true,
+                maturity: ScipMaturity::Stable,
+                scip_edges: 0,
+            },
+            ScipLanguageStatus {
+                language: "rust".into(),
+                indexer: "rust-analyzer".into(),
+                installed: false,
                 enabled: true,
                 maturity: ScipMaturity::Stable,
                 scip_edges: 0,
@@ -733,6 +765,13 @@ mod tests {
                 scip_edges: 0,
             },
         ];
-        assert_eq!(unverified_stable_languages(&rows), vec!["java"]);
+        let normal = evaluate_scip_status_gate(&rows, false);
+        assert_eq!(normal.fail, vec!["java"]);
+        assert_eq!(normal.warn_missing, vec!["rust"]);
+
+        let strict = evaluate_scip_status_gate(&rows, true);
+        assert_eq!(strict.fail, vec!["java", "rust"]);
+        assert!(strict.warn_missing.is_empty());
+        assert_eq!(unverified_stable_languages(&rows), vec!["java", "rust"]);
     }
 }
