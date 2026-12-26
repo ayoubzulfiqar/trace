@@ -133,6 +133,9 @@ hybrid = false
 # Local 256-dim dense-vector similarity (`local-subword-v1`, zero network access,
 # metadata cached under `.trace/models/`). Run `trace embeddings build` to precompute.
 embeddings = false
+# Embedding backend selector: "subword" (default) or "neural" (opt-in bge-small-en-v1.5
+# cached under `.trace/models/bge-small-en-v1.5/`; never calls remote APIs at query time).
+embeddings_backend = "subword"
 # Bounded co-access usefulness boost (capped at 0.05) from `symbol_usefulness`.
 # Reset anytime with `trace usefulness reset`.
 learned_ranking = false
@@ -169,6 +172,10 @@ When `[retrieval] embeddings = true`, `trace` currently ships `local-subword-v1`
 > **Payload trade-off:** Running `[retrieval] hybrid = true` with `embeddings = true` also appends up to 8 semantic `PartialMatch` candidates on every query. On the 20-task benchmark (`./scripts/bench_discovery.sh --combined`, top-7 signals), total MCP payload is `20,345` (`13.5% smaller` than baseline), with two dense tasks exceeding `1,500` tokens (`refactor require_auth`: `1,534`; `fix cancel_order`: `1,793`). With `embeddings = false` (`--new-signals`), all 20 tasks fit under `1,500` (`max = 1,486`, `29.8% smaller`).
 
 If `[retrieval] embeddings = false`, `get_task_context` skips the semantic signal entirely and uses BM25 + graph (plus optional learned usefulness).
+
+#### Opt-in neural backend status (`embeddings_backend = "neural"`)
+
+The config flag `[retrieval] embeddings_backend = "neural"` and cache path (`.trace/models/bge-small-en-v1.5/` with `model.onnx` + `sha256.txt`) are wired in. However, **this build intentionally omits `candle`/`fastembed-rs`/ONNX Runtime** so `cargo build` remains fast, single-binary, and fully offline. When `"neural"` is selected today, `trace` never calls a remote API and falls back cleanly to `local-subword-v1` (6/8 on the wording-mismatch fixture). The target ≥ 7/8 neural score is therefore **not yet measured** and remains pending an opt-in Cargo feature.
 
 ### Migration guide
 

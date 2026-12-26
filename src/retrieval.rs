@@ -26,6 +26,32 @@ pub const EMBEDDING_DIM: usize = 256;
 /// Identifier of the active local embedding model.
 pub const LOCAL_EMBEDDING_MODEL: &str = "local-subword-v1";
 
+/// Identifier and cache path for the opt-in neural embedding model.
+pub const NEURAL_EMBEDDING_MODEL: &str = "bge-small-en-v1.5";
+pub const NEURAL_MODEL_REL_DIR: &str = ".trace/models/bge-small-en-v1.5";
+
+/// Check whether a verified local neural model artifact exists under `.trace/models/`.
+///
+/// The default build keeps zero ONNX/candle dependencies so offline builds stay
+/// fast and portable. Even when `embeddings_backend = "neural"` is configured,
+/// query paths never call remote APIs and fall back cleanly to `local-subword-v1`.
+pub fn active_embedding_model(root: &Path) -> &'static str {
+    let cfg = crate::config::TraceConfig::load(root).unwrap_or_default();
+    if cfg.retrieval.embeddings_backend.eq_ignore_ascii_case("neural") {
+        let model_dir = root.join(NEURAL_MODEL_REL_DIR);
+        let weights = model_dir.join("model.onnx");
+        let sha_file = model_dir.join("sha256.txt");
+        if weights.is_file() && sha_file.is_file() && !EMBEDDING_FALLBACK_LOGGED.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "trace: neural model found at {} but this build omits the ONNX runtime; falling back to {}",
+                model_dir.display(),
+                LOCAL_EMBEDDING_MODEL
+            );
+        }
+    }
+    LOCAL_EMBEDDING_MODEL
+}
+
 /// Maximum usefulness boost applied so learned ranking never overrides graph evidence.
 pub const MAX_LEARNED_BOOST: f64 = 0.05;
 

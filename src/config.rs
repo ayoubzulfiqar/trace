@@ -31,7 +31,7 @@ pub struct TraceConfig {
     pub telemetry: TelemetryConfig,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RetrievalConfig {
     /// Enable BM25 + graph (+ optional semantic/learned) RRF retrieval in `get_task_context`.
     #[serde(default)]
@@ -39,9 +39,28 @@ pub struct RetrievalConfig {
     /// Enable local dense-vector semantic similarity cached under `.trace/models/`.
     #[serde(default)]
     pub embeddings: bool,
+    /// Embedding backend: `"subword"` (default offline hashing encoder) or `"neural"`
+    /// (opt-in `bge-small-en-v1.5` under `.trace/models/`; falls back to `"subword"` if absent).
+    #[serde(default = "default_embeddings_backend")]
+    pub embeddings_backend: String,
     /// Enable bounded co-access usefulness boost from `symbol_usefulness`.
     #[serde(default)]
     pub learned_ranking: bool,
+}
+
+fn default_embeddings_backend() -> String {
+    "subword".to_string()
+}
+
+impl Default for RetrievalConfig {
+    fn default() -> Self {
+        Self {
+            hybrid: false,
+            embeddings: false,
+            embeddings_backend: default_embeddings_backend(),
+            learned_ranking: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
