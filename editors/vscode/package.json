@@ -1,0 +1,47 @@
+{
+  "name": "trace-code-graph",
+  "displayName": "trace — Code Graph & Guardrails",
+  "description": "Local-first architectural violation status bar, hover callers/callees, and Find Callers/Callees powered by trace.",
+  "version": "0.1.0",
+  "publisher": "trace-dev",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other",
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "workspaceContains:.trace",
+    "onCommand:trace.findCallers",
+    "onCommand:trace.findCallees",
+    "onCommand:trace.checkViolations"
+  ],
+  "main": "./src/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "trace.findCallers",
+        "title": "Trace: Find Callers"
+      },
+      {
+        "command": "trace.findCallees",
+        "title": "Trace: Find Callees"
+      },
+      {
+        "command": "trace.checkViolations",
+        "title": "Trace: Check Architectural Violations"
+      }
+    ],
+    "configuration": {
+      "title": "trace",
+      "properties": {
+        "trace.binaryPath": {
+          "type": "string",
+          "default": "trace",
+          "description": "Path to the trace CLI binary."
+        }
+      }
+    }
+  }
+}
